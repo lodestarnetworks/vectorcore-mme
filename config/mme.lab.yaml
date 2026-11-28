@@ -1,0 +1,43 @@
+# Laboratory profile for a Linux host with local HSS, SGW and PGW peers.
+nf:
+  origin_host: mme.epc.example.test
+  origin_realm: epc.example.test
+  mme_name: lab-mme
+  mcc: "001"
+  mnc: "01"
+  mmegi: 1
+  mmec: 1
+  tai_list:
+    - {mcc: "001", mnc: "01", tac: 1}
+
+s1ap:
+  bind_address: "127.0.0.1"
+  bind_port: 36412
+
+diameter:
+  origin_host: mme.epc.example.test
+  origin_realm: epc.example.test
+  peers:
+    - name: lab-hss
+      address: "127.0.0.2:3868"
+      transport: tcp
+
+s11:
+  bind_address: "127.0.0.1"
+  bind_port: 2123
+
+gateway_selection:
+  dns:
+    enabled: false
+  sgw:
+    sgw_address: "127.0.0.3:2123"
+  pgw:
+    pgw_address: "127.0.0.4:2123"
+    prefer_s6a_static: false
+
+database:
+  mode: memory
+
+api:
+  enabled: false
+  bind_address: "127.0.0.1"

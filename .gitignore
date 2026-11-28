@@ -1,0 +1,6 @@
+/bin/
+/web/node_modules/
+/config/mme.yaml
+*.db
+*.db-shm
+*.db-wal
