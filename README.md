@@ -1,8 +1,10 @@
-# Lodestar Networks VectorCore MME
+# Lodestar VectorCore-MME Patched
 
-This is the patched VectorCore Mobility Management Entity used on Lodestar’s 4G network. The 28 November 2026 snapshot includes the fix for a Downlink Data Notification that arrives while the eNodeB is releasing the handset’s S1 connection. The MME retains the notification and pages the handset after release completes. If the eNodeB sends Release Complete while the notification is still being processed, the MME waits up to three seconds for that handset’s operation to finish.
+**Lodestar VectorCore-MME Patched** is Lodestar Networks’ version of the [VectorCore MME](https://github.com/vectorcore-mobile/vectorcore-mme). The MME (Mobility Management Entity) is the part of a 4G network that registers phones, asks the radio sites to wake them when data is waiting, and helps them move between sites.
 
-The operator comparison covers paging, handover, authentication, gateway selection, restart handling and SMS. It also identifies features disabled in this build. [Read the comparison](COMPARISON.md) or [browse the backend changes on GitHub](https://github.com/lodestarnetworks/vectorcore-mme/compare/upstream-runtime-04d436e...lodestar-runtime-20261128).
+The 28 November 2026 release fixes a case where a phone could miss a wake-up. If data arrives just as its radio connection is closing, Lodestar remembers that data is waiting and pages the phone once the connection closes. It also checks each required gateway update during a direct handover between sites. This matters when a phone has separate connections for internet access and 4G calling.
+
+Stock VectorCore supports some options this release disables, including handovers coordinated through the MME and fallback to a compatible 2G or 3G voice network. [Read the plain-English comparison](COMPARISON.md) or [inspect the backend changes](https://github.com/lodestarnetworks/vectorcore-mme/compare/upstream-runtime-04d436e...lodestar-runtime-20261128).
 
 ## Build and check
 
