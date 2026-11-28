@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package esm
 
 import (
@@ -13,6 +15,22 @@ const (
 	PDNTypeIPv4v6 uint8 = 0x03
 	PDNTypeNonIP  uint8 = 0x05
 )
+
+// Request type values from 3GPP TS 24.008 §10.5.6.17.  Keep emergency
+// requests explicit: a network without an emergency PDN must reject them and
+// must never reinterpret them as a normal subscriber APN request.
+const (
+	RequestTypeInitial                 uint8 = 0x01
+	RequestTypeHandover                uint8 = 0x02
+	RequestTypeEmergency               uint8 = 0x04
+	RequestTypeHandoverEmergencyBearer uint8 = 0x05
+)
+
+// IsEmergencyRequestType reports whether a PDN Connectivity Request is for
+// emergency bearer services.
+func IsEmergencyRequestType(requestType uint8) bool {
+	return requestType == RequestTypeEmergency || requestType == RequestTypeHandoverEmergencyBearer
+}
 
 // PDNConnectivityRequest holds the decoded ESM PDN Connectivity Request.
 type PDNConnectivityRequest struct {
@@ -71,16 +89,17 @@ type NegotiatedQoS struct {
 // activation request needed to independently inspect its mandatory fields and
 // legacy inter-system optional IEs.
 type ActivateDefaultEPSBearerContextRequest struct {
-	EPSBearerID            uint8
-	ProcedureTransactionID uint8
-	QCI                    uint8
-	APN                    string
-	PDNType                uint8
-	IPv4                   net.IP
-	OptionalIEs            ActivateDefaultBearerOptionalIEs
-	APNAMBR                []byte
-	ESMCause               uint8
-	PCO                    []byte
+	EPSBearerID             uint8
+	ProcedureTransactionID  uint8
+	QCI                     uint8
+	APN                     string
+	PDNType                 uint8
+	IPv4                    net.IP
+	IPv6InterfaceIdentifier []byte
+	OptionalIEs             ActivateDefaultBearerOptionalIEs
+	APNAMBR                 []byte
+	ESMCause                uint8
+	PCO                     []byte
 }
 
 type ESMInformationResponse struct {
@@ -379,6 +398,58 @@ func EncodePDNConnectivityAcceptWithQoSAndCause(pti uint8, apn string, ebi uint8
 // optional inter-system mobility IEs. Existing callers that do not select
 // them continue to use EncodePDNConnectivityAcceptWithQoSAndCause.
 func EncodePDNConnectivityAcceptWithQoSAndCauseAndOptionalIEs(pti uint8, apn string, ebi uint8, ueIPv4 net.IP, qci uint8, apnAMBRUpBps uint32, apnAMBRDownBps uint32, esmCause uint8, pco []byte, optionalIEs ActivateDefaultBearerOptionalIEs) []byte {
+	// Preserve the established IPv4 API, including its zero-address fallback.
+	v4 := ueIPv4.To4()
+	if v4 == nil {
+		v4 = net.IPv4zero.To4()
+	}
+	return encodePDNConnectivityAcceptWithAddress(pti, apn, ebi, append([]byte{PDNTypeIPv4}, v4...), qci, apnAMBRUpBps, apnAMBRDownBps, esmCause, pco, optionalIEs)
+}
+
+// PDNAddress carries the network-selected address families. IPv6 is the full
+// PAA address; NAS sends its lower 64-bit interface identifier, while the PGW
+// supplies the prefix through IPv6 Router Advertisement (TS 24.301 §9.9.4.9).
+type PDNAddress struct {
+	PDNType uint8
+	IPv4    net.IP
+	IPv6    net.IP
+}
+
+// EncodePDNConnectivityAcceptWithPDNAddress encodes an activation request for
+// the selected family without silently substituting an IPv4 zero address.
+func EncodePDNConnectivityAcceptWithPDNAddress(pti uint8, apn string, ebi uint8, address PDNAddress, qci uint8, apnAMBRUpBps uint32, apnAMBRDownBps uint32, esmCause uint8, pco []byte, optionalIEs ActivateDefaultBearerOptionalIEs) ([]byte, error) {
+	pdnAddress, err := encodePDNAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	return encodePDNConnectivityAcceptWithAddress(pti, apn, ebi, pdnAddress, qci, apnAMBRUpBps, apnAMBRDownBps, esmCause, pco, optionalIEs), nil
+}
+
+func encodePDNAddress(address PDNAddress) ([]byte, error) {
+	value := []byte{address.PDNType}
+	switch address.PDNType {
+	case PDNTypeIPv4, PDNTypeIPv6, PDNTypeIPv4v6:
+	default:
+		return nil, fmt.Errorf("esm: unsupported PDN address type %d", address.PDNType)
+	}
+	if address.PDNType == PDNTypeIPv6 || address.PDNType == PDNTypeIPv4v6 {
+		v6 := address.IPv6.To16()
+		if v6 == nil || address.IPv6.To4() != nil {
+			return nil, fmt.Errorf("esm: PDN address requires IPv6")
+		}
+		value = append(value, v6[8:]...)
+	}
+	if address.PDNType == PDNTypeIPv4 || address.PDNType == PDNTypeIPv4v6 {
+		v4 := address.IPv4.To4()
+		if v4 == nil {
+			return nil, fmt.Errorf("esm: PDN address requires IPv4")
+		}
+		value = append(value, v4...)
+	}
+	return value, nil
+}
+
+func encodePDNConnectivityAcceptWithAddress(pti uint8, apn string, ebi uint8, pdnAddress []byte, qci uint8, apnAMBRUpBps uint32, apnAMBRDownBps uint32, esmCause uint8, pco []byte, optionalIEs ActivateDefaultBearerOptionalIEs) []byte {
 	if qci == 0 {
 		qci = 9
 	}
@@ -399,14 +470,9 @@ func EncodePDNConnectivityAcceptWithQoSAndCauseAndOptionalIEs(pti uint8, apn str
 	buf = append(buf, byte(len(apnEncoded)))
 	buf = append(buf, apnEncoded...)
 
-	// PDN Address (mandatory type-4 IE): Length(1B) + PDNType(1B) + IP(4B for IPv4)
-	v4 := ueIPv4.To4()
-	if v4 == nil {
-		v4 = net.IP{0, 0, 0, 0}
-	}
-	buf = append(buf, 5)           // length = 1 (PDN type) + 4 (IPv4)
-	buf = append(buf, PDNTypeIPv4) // PDN type = IPv4
-	buf = append(buf, v4[0], v4[1], v4[2], v4[3])
+	// Mandatory type-4 PDN Address: type, optional IPv6 IID, optional IPv4.
+	buf = append(buf, byte(len(pdnAddress)))
+	buf = append(buf, pdnAddress...)
 
 	// TS 24.301 table 8.3.6.1 requires optional IEs in this order.
 	if optionalIEs.TransactionIdentifier != nil {
@@ -581,9 +647,27 @@ func DecodeActivateDefaultEPSBearerContextRequest(data []byte) (*ActivateDefault
 	if paaLen < 1 || i+paaLen > len(data) {
 		return nil, fmt.Errorf("esm: truncated PDN address")
 	}
-	req.PDNType = data[i]
-	if req.PDNType == PDNTypeIPv4 && paaLen == 5 {
+	req.PDNType = data[i] & 0x07
+	switch req.PDNType {
+	case PDNTypeIPv4:
+		if paaLen != 5 {
+			return nil, fmt.Errorf("esm: invalid IPv4 PDN address length %d", paaLen)
+		}
 		req.IPv4 = append(net.IP(nil), data[i+1:i+5]...)
+	case PDNTypeIPv6, PDNTypeIPv4v6:
+		wantLength := 9
+		if req.PDNType == PDNTypeIPv4v6 {
+			wantLength = 13
+		}
+		if paaLen != wantLength {
+			return nil, fmt.Errorf("esm: invalid PDN type %d address length %d", req.PDNType, paaLen)
+		}
+		req.IPv6InterfaceIdentifier = append([]byte(nil), data[i+1:i+9]...)
+		if req.PDNType == PDNTypeIPv4v6 {
+			req.IPv4 = append(net.IP(nil), data[i+9:i+13]...)
+		}
+	default:
+		return nil, fmt.Errorf("esm: unsupported PDN address type %d", req.PDNType)
 	}
 	i += paaLen
 

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -20,7 +22,12 @@ type ERABModifyItem struct {
 	PreemptionCapability    bool
 	PreemptionVulnerability bool
 	BearerQoS               []byte
-	NASPDU                  []byte
+	// PlainNASPDU is accepted only by the live send wrapper. It is protected
+	// under the per-UE protected-NAS dispatch owner immediately before the
+	// exact S1 association FIFO admission.
+	PlainNASPDU []byte
+	// NASPDU is wire-ready protected NAS for pure encoder callers only.
+	NASPDU []byte
 }
 
 type ERABModifyResponse struct {
@@ -39,31 +46,47 @@ func (s *Server) SendERABModifyRequestTracked(mmeUEID uint32, items []ERABModify
 	if !ok {
 		return fmt.Errorf("s1ap: UE %d not found", mmeUEID)
 	}
-	ue.Lock()
-	enbAddr := ue.ENBGlobalID
-	enbS1APID := ue.ENBS1APID
-	bindingGeneration := ue.S1BindingGeneration
-	ue.Unlock()
-	if enbAddr == "" || enbS1APID == 0 {
-		return fmt.Errorf("s1ap: UE %d has no active S1 binding", mmeUEID)
-	}
-	if transactionID != "" {
-		ebis := make([]uint8, 0, len(items))
-		for _, item := range items {
-			ebis = append(ebis, item.EBI)
+	plains := make([][]byte, len(items))
+	ebis := make([]uint8, len(items))
+	for i, item := range items {
+		if len(item.PlainNASPDU) == 0 || len(item.NASPDU) != 0 {
+			return fmt.Errorf("s1ap: E-RAB %d live modify requires plaintext NAS only", item.EBI)
 		}
-		s.registerPendingERABProcedureForEBIs(ue, transactionID, procedureKind, bindingGeneration, ebis)
+		plains[i] = append([]byte(nil), item.PlainNASPDU...)
+		ebis[i] = item.EBI
 	}
-
-	msg, err := BuildERABModifyRequest(mmeUEID, enbS1APID, nil, items)
+	err := s.sendProtectedS1APBatch(
+		mmeUEID,
+		ue,
+		"erab-modify-egress",
+		plains,
+		func(owner *uecontext.Context, protected [][]byte) (string, uint64, []byte, error) {
+			wireItems := make([]ERABModifyItem, len(items))
+			copy(wireItems, items)
+			for i := range wireItems {
+				wireItems[i].PlainNASPDU = nil
+				wireItems[i].NASPDU = append([]byte(nil), protected[i]...)
+			}
+			msg, buildErr := BuildERABModifyRequest(mmeUEID, owner.ENBS1APID, nil, wireItems)
+			return owner.ENBGlobalID, owner.S1AssociationEpoch, msg, buildErr
+		},
+		func(owner *uecontext.Context, protected [][]byte) error {
+			if transactionID == "" {
+				return nil
+			}
+			if existing := owner.PendingERABProcedures[transactionID]; existing != nil {
+				return fmt.Errorf("E-RAB procedure %q already exists", transactionID)
+			}
+			s.registerPendingERABProcedureForEBIsLocked(owner, transactionID, procedureKind, owner.S1BindingGeneration, ebis)
+			return nil
+		},
+		func(owner *uecontext.Context, _ [][]byte) error {
+			owner.LastDownlinkNASMessage = "Modify EPS Bearer Context Request"
+			return nil
+		},
+	)
 	if err != nil {
-		if transactionID != "" {
-			s.unregisterPendingERABProcedure(ue, transactionID)
-		}
-		return err
-	}
-	if err := s.sendToAddr(enbAddr, msg); err != nil {
-		if transactionID != "" {
+		if admitted, classified := associationWriteOutcome(err); !classified || !admitted {
 			s.unregisterPendingERABProcedure(ue, transactionID)
 		}
 		return err
@@ -135,7 +158,7 @@ func encodeERABModifyItemBody(item ERABModifyItem) []byte {
 	if arp == 0 {
 		arp = 8
 	}
-	gbrInfo, gbrPresent := deriveGBRQosInformation(qci, item.BearerQoS)
+	gbrInfo, gbrPresent := deriveGBRQosInformation(item.BearerQoS)
 
 	w := aper.NewBitWriter()
 	w.WriteBit(0) // extension marker
@@ -278,10 +301,11 @@ func (s *Server) handleERABModifyResponse(remoteAddr string, p *pdu.PDU, raw []b
 			zap.String("raw_s1ap_hex", hex.EncodeToString(raw)))
 		return
 	}
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 	received := make(map[uint8]struct{}, len(resp.Successful)+len(resp.Failed))
 	for _, ebi := range resp.Successful {
 		received[ebi] = struct{}{}
@@ -330,10 +354,11 @@ func (s *Server) handleERABModifyFailure(remoteAddr string, p *pdu.PDU, ieList [
 			}
 		}
 	}
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, mmeUEID, enbUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, mmeUEID, enbUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 	ue.Lock()
 	var proc *uecontext.PendingERABProcedure
 	for _, pending := range ue.PendingERABProcedures {

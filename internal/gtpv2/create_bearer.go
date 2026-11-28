@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import (
@@ -31,9 +33,6 @@ type CreateBearerBearer struct {
 	PGWS5S8UIP         []byte
 	ENBS1UTEID         uint32
 	ENBS1UIP           []byte
-	// RANNASCause is the eNB or UE reason a bearer was not created; sent on
-	// S11 for a failed bearer (TS 29.274 Table 7.2.4-2).
-	RANNASCause *RANNASCause
 }
 
 type CreateBearerResponseMeta struct {
@@ -206,9 +205,6 @@ func EncodeCreateBearerResponseWithMeta(teid uint32, seq uint32, cause uint8, be
 		if b.SGWS1UTEID != 0 && len(b.SGWS1UIP) == 4 {
 			children = append(children, EncodeFTEID(IFTypeS1USGW, b.SGWS1UTEID, net.IP(b.SGWS1UIP), FTEIDInstanceSGWU))
 		}
-		if b.RANNASCause != nil && !IsAcceptedCause(bearerCause) {
-			children = append(children, EncodeRANNASCause(*b.RANNASCause))
-		}
 		ies = append(ies, EncodeGrouped(IETypeBearerContext, 0, children))
 	}
 	return Encode(&Message{
@@ -220,10 +216,12 @@ func EncodeCreateBearerResponseWithMeta(teid uint32, seq uint32, cause uint8, be
 }
 
 type UpdateBearerRequest struct {
-	TEID    uint32
-	SeqNum  uint32
-	Bearers []UpdateBearerBearer
-	AMBR    []byte
+	TEID       uint32
+	SeqNum     uint32
+	PTI        uint8
+	PTIPresent bool
+	Bearers    []UpdateBearerBearer
+	AMBR       []byte
 }
 
 type UpdateBearerBearer struct {
@@ -241,6 +239,11 @@ func DecodeUpdateBearerRequest(m *Message) (*UpdateBearerRequest, error) {
 		return nil, fmt.Errorf("gtpv2: expected Update Bearer Request (97), got %d", m.Type)
 	}
 	req := &UpdateBearerRequest{TEID: m.TEID, SeqNum: m.SeqNum}
+	pti, present, err := decodeRequestPTI(m.IEs, "Update Bearer Request")
+	if err != nil {
+		return nil, err
+	}
+	req.PTI, req.PTIPresent = pti, present
 	if ambrIE := FindIE(m.IEs, IETypeAMBR, 0); ambrIE != nil {
 		req.AMBR = append([]byte(nil), ambrIE.Value...)
 	}
@@ -312,9 +315,49 @@ func EncodeUpdateBearerResponseWithMeta(teid uint32, seq uint32, cause uint8, be
 }
 
 type DeleteBearerRequest struct {
-	TEID   uint32
-	SeqNum uint32
-	EBIs   []uint8
+	TEID         uint32
+	SeqNum       uint32
+	PTI          uint8
+	PTIPresent   bool
+	Cause        uint8
+	CausePresent bool
+	// LinkedEBIs are top-level EBI IEs with instance 0. They identify a
+	// linked/default bearer and therefore all bearers of that PDN.
+	LinkedEBIs []uint8
+	// EBIs are top-level EBI IEs with instance 1. They identify dedicated
+	// bearers. The two request forms are mutually exclusive.
+	EBIs []uint8
+}
+
+type DeleteBearerResponseBearer struct {
+	EBI   uint8
+	Cause uint8
+}
+
+type DeleteBearerResponseContent struct {
+	LinkedEBIs []uint8
+	Bearers    []DeleteBearerResponseBearer
+}
+
+func (r *DeleteBearerRequest) RequestedEBIs() []uint8 {
+	if r == nil {
+		return nil
+	}
+	out := make([]uint8, 0, len(r.LinkedEBIs)+len(r.EBIs))
+	out = append(out, r.LinkedEBIs...)
+	out = append(out, r.EBIs...)
+	return out
+}
+
+func (r *DeleteBearerRequest) ResponseContent(cause uint8) DeleteBearerResponseContent {
+	if r == nil {
+		return DeleteBearerResponseContent{}
+	}
+	content := DeleteBearerResponseContent{LinkedEBIs: append([]uint8(nil), r.LinkedEBIs...)}
+	for _, ebi := range r.EBIs {
+		content.Bearers = append(content.Bearers, DeleteBearerResponseBearer{EBI: ebi, Cause: cause})
+	}
+	return content
 }
 
 func DecodeDeleteBearerRequest(m *Message) (*DeleteBearerRequest, error) {
@@ -322,36 +365,105 @@ func DecodeDeleteBearerRequest(m *Message) (*DeleteBearerRequest, error) {
 		return nil, fmt.Errorf("gtpv2: expected Delete Bearer Request (99), got %d", m.Type)
 	}
 	req := &DeleteBearerRequest{TEID: m.TEID, SeqNum: m.SeqNum}
+	pti, present, err := decodeRequestPTI(m.IEs, "Delete Bearer Request")
+	if err != nil {
+		return nil, err
+	}
+	req.PTI, req.PTIPresent = pti, present
+	cause, present, err := decodeDeleteBearerRequestCause(m.IEs)
+	if err != nil {
+		return nil, err
+	}
+	req.Cause, req.CausePresent = cause, present
+	seenLinked := make(map[uint8]struct{})
+	seenDedicated := make(map[uint8]struct{})
 	for _, ie := range m.IEs {
 		if ie.Type == IETypeEBI {
+			if ie.Instance != 0 && ie.Instance != 1 {
+				continue
+			}
 			ebi, err := DecodeEBI(&ie)
 			if err != nil {
 				return nil, fmt.Errorf("%w: Delete Bearer Request invalid EPS Bearer ID: %v", ErrMandatoryIEIncorrect, err)
 			}
-			req.EBIs = append(req.EBIs, ebi)
-			continue
+			if ebi < 5 || ebi > 15 {
+				return nil, fmt.Errorf("%w: Delete Bearer Request invalid EPS Bearer ID %d", ErrMandatoryIEIncorrect, ebi)
+			}
+			if ie.Instance == 0 {
+				if _, duplicate := seenLinked[ebi]; duplicate {
+					return nil, fmt.Errorf("%w: Delete Bearer Request duplicate linked EPS Bearer ID %d", ErrMandatoryIEIncorrect, ebi)
+				}
+				seenLinked[ebi] = struct{}{}
+				req.LinkedEBIs = append(req.LinkedEBIs, ebi)
+			} else {
+				if _, duplicate := seenDedicated[ebi]; duplicate {
+					return nil, fmt.Errorf("%w: Delete Bearer Request duplicate dedicated EPS Bearer ID %d", ErrMandatoryIEIncorrect, ebi)
+				}
+				seenDedicated[ebi] = struct{}{}
+				req.EBIs = append(req.EBIs, ebi)
+			}
 		}
-		if ie.Type != IETypeBearerContext {
-			continue
-		}
-		children, err := FindGroupedIEs(&ie)
-		if err != nil {
-			return nil, err
-		}
-		ebiIE := FindIE(children, IETypeEBI, 0)
-		if ebiIE == nil {
-			return nil, fmt.Errorf("%w: Delete Bearer Request Bearer Context missing EPS Bearer ID", ErrMandatoryIEMissing)
-		}
-		ebi, err := DecodeEBI(ebiIE)
-		if err != nil {
-			return nil, fmt.Errorf("%w: Delete Bearer Request Bearer Context invalid EPS Bearer ID: %v", ErrMandatoryIEIncorrect, err)
-		}
-		req.EBIs = append(req.EBIs, ebi)
 	}
-	if len(req.EBIs) == 0 {
+	if len(req.LinkedEBIs) != 0 && len(req.EBIs) != 0 {
+		return nil, fmt.Errorf("%w: Delete Bearer Request combines linked and dedicated EPS Bearer IDs", ErrMandatoryIEIncorrect)
+	}
+	if len(req.LinkedEBIs) == 0 && len(req.EBIs) == 0 {
 		return nil, fmt.Errorf("%w: Delete Bearer Request missing EBI", ErrMandatoryIEMissing)
 	}
 	return req, nil
+}
+
+// decodeRequestPTI preserves the conditional PTI carried by a UE-originated
+// bearer-resource procedure. TS 29.274 §8.35 fixes the IE payload at one
+// octet; TS 24.007 §11.2.3.1a reserves 0 for "unassigned" and 255.
+func decodeRequestPTI(ies []IE, messageName string) (uint8, bool, error) {
+	var ptiIE *IE
+	for i := range ies {
+		if ies[i].Type != IETypePTI || ies[i].Instance != 0 {
+			continue
+		}
+		if ptiIE != nil {
+			return 0, false, fmt.Errorf("%w: %s duplicate PTI", ErrMandatoryIEIncorrect, messageName)
+		}
+		ptiIE = &ies[i]
+	}
+	if ptiIE == nil {
+		return 0, false, nil
+	}
+	if len(ptiIE.Value) != 1 {
+		return 0, false, fmt.Errorf("%w: %s invalid PTI length %d", ErrMandatoryIEIncorrect, messageName, len(ptiIE.Value))
+	}
+	pti := ptiIE.Value[0]
+	if pti == 0 || pti == 255 {
+		return 0, false, fmt.Errorf("%w: %s invalid PTI value %d", ErrMandatoryIEIncorrect, messageName, pti)
+	}
+	return pti, true, nil
+}
+
+func decodeDeleteBearerRequestCause(ies []IE) (uint8, bool, error) {
+	var causeIE *IE
+	for i := range ies {
+		if ies[i].Type != IETypeCause || ies[i].Instance != 0 {
+			continue
+		}
+		if causeIE != nil {
+			return 0, false, fmt.Errorf("%w: Delete Bearer Request duplicate Cause", ErrMandatoryIEIncorrect)
+		}
+		causeIE = &ies[i]
+	}
+	if causeIE == nil {
+		return 0, false, nil
+	}
+	// TS 29.274 §8.4 defines only the two-octet short form and six-octet
+	// form with an offending-IE reference.
+	if len(causeIE.Value) != 2 && len(causeIE.Value) != 6 {
+		return 0, false, fmt.Errorf("%w: Delete Bearer Request invalid Cause length %d", ErrMandatoryIEIncorrect, len(causeIE.Value))
+	}
+	cause := causeIE.Value[0]
+	if cause == 0 || cause == 1 {
+		return 0, false, fmt.Errorf("%w: Delete Bearer Request invalid Cause value %d", ErrMandatoryIEIncorrect, cause)
+	}
+	return cause, true, nil
 }
 
 func EncodeDeleteBearerResponse(teid uint32, seq uint32, cause uint8, ebis []uint8) []byte {
@@ -359,12 +471,31 @@ func EncodeDeleteBearerResponse(teid uint32, seq uint32, cause uint8, ebis []uin
 }
 
 func EncodeDeleteBearerResponseWithMeta(teid uint32, seq uint32, cause uint8, ebis []uint8, meta *DeleteBearerResponseMeta) []byte {
+	content := DeleteBearerResponseContent{Bearers: make([]DeleteBearerResponseBearer, 0, len(ebis))}
+	for _, ebi := range ebis {
+		content.Bearers = append(content.Bearers, DeleteBearerResponseBearer{EBI: ebi, Cause: cause})
+	}
+	return EncodeDeleteBearerResponseContentWithMeta(teid, seq, cause, content, meta)
+}
+
+func EncodeDeleteBearerResponseContent(teid uint32, seq uint32, cause uint8, content DeleteBearerResponseContent) []byte {
+	return EncodeDeleteBearerResponseContentWithMeta(teid, seq, cause, content, nil)
+}
+
+func EncodeDeleteBearerResponseContentWithMeta(teid uint32, seq uint32, cause uint8, content DeleteBearerResponseContent, meta *DeleteBearerResponseMeta) []byte {
 	ies := []IE{EncodeCause(cause)}
+	for _, ebi := range content.LinkedEBIs {
+		ies = append(ies, EncodeEBI(ebi, 0))
+	}
 	if meta != nil && meta.IncludeULI {
 		ies = append(ies, EncodeULI(meta.ULIPLMN, meta.ULITAC, meta.ULIECI))
 	}
-	for _, ebi := range ebis {
-		children := []IE{EncodeEBI(ebi, 0), EncodeCause(cause)}
+	for _, bearer := range content.Bearers {
+		bearerCause := bearer.Cause
+		if bearerCause == 0 {
+			bearerCause = cause
+		}
+		children := []IE{EncodeEBI(bearer.EBI, 0), EncodeCause(bearerCause)}
 		ies = append(ies, EncodeGrouped(IETypeBearerContext, 0, children))
 	}
 	if meta != nil && meta.IncludeULITimestamp {

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package sms coordinates SMS transactions without knowing the core-side
 // transport. SGd is one adapter; a future SGs-AP adapter will implement the
 // same Transport interface.
@@ -14,10 +16,13 @@ import (
 )
 
 type MORequest struct {
-	IMSI        string
-	MSISDN      string
-	RPReference uint8
-	SMRPUI      []byte
+	// TransactionID is an opaque replay identity containing no UE identity
+	// or SMS content. It survives transport errors within a bounded window.
+	TransactionID string
+	IMSI          string
+	MSISDN        string
+	RPReference   uint8
+	SMRPUI        []byte
 }
 type MOResult struct{ SMRPUI []byte }
 type Transport interface {
@@ -38,6 +43,9 @@ type Service struct {
 	transport Transport
 	mu        sync.Mutex
 	pending   map[string]*PendingMT
+	moMu      sync.Mutex
+	moReplay  map[[32]byte]*moReplayEntry
+	moNow     func() time.Time
 }
 type PendingMT struct {
 	IMSI        string
@@ -49,7 +57,7 @@ type PendingMT struct {
 }
 
 func New(transport Transport) *Service {
-	return &Service{transport: transport, pending: make(map[string]*PendingMT)}
+	return &Service{transport: transport, pending: make(map[string]*PendingMT), moReplay: make(map[[32]byte]*moReplayEntry), moNow: time.Now}
 }
 
 func (s *Service) QueueMT(imsi, correlation string, rpdu []byte, ttl time.Duration) (*PendingMT, error) {
@@ -172,5 +180,5 @@ func (s *Service) HandleMO(ctx context.Context, imsi, msisdn string, rpdu []byte
 		return nil, fmt.Errorf("sms: RPDU exceeds SGd SM-RP-UI limit")
 	}
 	// TS 29.338 SM-RP-UI contains the TPDU. RP framing is strictly NAS-side.
-	return s.transport.SendMobileOriginatedSMS(ctx, &MORequest{IMSI: imsi, MSISDN: msisdn, RPReference: rp.Reference, SMRPUI: append([]byte(nil), rp.TPDU...)})
+	return s.sendMOWithReplay(ctx, imsi, rpdu, &MORequest{IMSI: imsi, MSISDN: msisdn, RPReference: rp.Reference, SMRPUI: append([]byte(nil), rp.TPDU...)})
 }

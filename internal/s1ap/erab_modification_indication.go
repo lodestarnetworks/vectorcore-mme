@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -37,10 +39,16 @@ type erabModificationIndication struct {
 }
 
 type pendingERABModificationIndication struct {
+	UE                *uecontext.Context
 	RemoteAddr        string
+	AssociationEpoch  uint64
 	MMEUEID           uint32
 	ENBUEID           uint32
+	BindingGeneration uint64
 	CorrelationID     string
+	SGWAddress        string
+	SGWCTEID          uint32
+	MMES11TEID        uint32
 	RequestedModified map[uint8]erabModificationIndicationItem
 	DesiredByEBI      map[uint8]erabModificationIndicationItem
 	ImmediateFailures []erabModificationFailure
@@ -53,51 +61,65 @@ func (s *Server) handleERABModificationIndication(remoteAddr string, p *pdu.PDU,
 		log.Warn("s1ap: E-RAB Modification Indication decode failed", zap.Error(err))
 		return
 	}
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, ind.MMEUEID, ind.ENBUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, ind.MMEUEID, ind.ENBUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 
-	correlationID, req, pending, finalFailures, err := s.prepareERABModificationMBR(ue, remoteAddr, ind)
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
+	// Publish the persistent access-mutation owner under the same mutex used by
+	// BBM reservation.  No S11 or S1 I/O occurs while it is held.
+	s.s1ReplacementMu.Lock()
+	if s.s1Replacements[ue] != nil {
+		s.s1ReplacementMu.Unlock()
+		log.Warn("s1ap: E-RAB Modification Indication rejected during S1 replacement")
+		return
+	}
+	correlationID, req, pending, finalFailures, err := s.prepareERABModificationMBR(ue, remoteAddr, associationEpoch, ind)
 	if err != nil {
+		s.s1ReplacementMu.Unlock()
 		log.Warn("s1ap: E-RAB Modification Indication preparation failed", zap.Error(err))
 		return
 	}
 	if len(pending.RequestedModified) == 0 {
+		s.s1ReplacementMu.Unlock()
 		sort.Slice(finalFailures, func(i, j int) bool { return finalFailures[i].EBI < finalFailures[j].EBI })
-		if err := s.sendERABModificationConfirm(remoteAddr, ind.MMEUEID, ind.ENBUEID, nil, finalFailures, nil); err != nil {
+		if err := s.sendERABModificationConfirm(remoteAddr, associationEpoch, ind.MMEUEID, ind.ENBUEID, nil, finalFailures, nil); err != nil {
 			log.Warn("s1ap: E-RAB Modification Confirm send failed", zap.Error(err))
 		}
 		return
 	}
 	if req == nil {
+		s.s1ReplacementMu.Unlock()
 		sort.Slice(finalFailures, func(i, j int) bool { return finalFailures[i].EBI < finalFailures[j].EBI })
-		if err := s.sendERABModificationConfirm(remoteAddr, ind.MMEUEID, ind.ENBUEID, nil, finalFailures, nil); err != nil {
+		if err := s.sendERABModificationConfirm(remoteAddr, associationEpoch, ind.MMEUEID, ind.ENBUEID, nil, finalFailures, nil); err != nil {
 			log.Warn("s1ap: E-RAB Modification Confirm send failed", zap.Error(err))
 		}
 		return
 	}
 
 	s.pendingERABModificationInds.Store(correlationID, pending)
+	s.s1ReplacementMu.Unlock()
 	if err := s.s11.SendMBR(ind.MMEUEID, req); err != nil {
-		s.pendingERABModificationInds.Delete(correlationID)
-		finalFailures = append(finalFailures, immediateTransportFailures(pending)...)
-		sort.Slice(finalFailures, func(i, j int) bool { return finalFailures[i].EBI < finalFailures[j].EBI })
 		log.Warn("s1ap: E-RAB Modification Indication S11 Modify Bearer failed", zap.Error(err))
-		if sendErr := s.sendERABModificationConfirm(remoteAddr, ind.MMEUEID, ind.ENBUEID, nil, finalFailures, nil); sendErr != nil {
-			log.Warn("s1ap: E-RAB Modification Confirm send failed", zap.Error(sendErr))
-		}
+		// Settle the same exact immutable owner as an asynchronous result. A nil
+		// response is valid only for this local pre-response transport error.
+		s.HandleMBRResult(ind.MMEUEID, correlationID, nil, err)
 	}
 }
 
-func (s *Server) prepareERABModificationMBR(ue *uecontext.Context, remoteAddr string, ind *erabModificationIndication) (string, *gtpv2.ModifyBearerRequest, *pendingERABModificationIndication, []erabModificationFailure, error) {
+func (s *Server) prepareERABModificationMBR(ue *uecontext.Context, remoteAddr string, associationEpoch uint64, ind *erabModificationIndication) (string, *gtpv2.ModifyBearerRequest, *pendingERABModificationIndication, []erabModificationFailure, error) {
 	ue.Lock()
 	defer ue.Unlock()
 
 	pending := &pendingERABModificationIndication{
+		UE:                ue,
 		RemoteAddr:        remoteAddr,
+		AssociationEpoch:  associationEpoch,
 		MMEUEID:           ind.MMEUEID,
 		ENBUEID:           ind.ENBUEID,
+		BindingGeneration: ue.S1BindingGeneration,
 		CorrelationID:     fmt.Sprintf("erabmodind-%d-%d", ind.MMEUEID, time.Now().UnixNano()),
 		RequestedModified: make(map[uint8]erabModificationIndicationItem, len(ind.Modified)),
 		DesiredByEBI:      make(map[uint8]erabModificationIndicationItem, len(ind.Modified)+len(ind.NotModified)),
@@ -167,12 +189,28 @@ func (s *Server) prepareERABModificationMBR(ue *uecontext.Context, remoteAddr st
 	if len(mbrBearers) == 0 {
 		return pending.CorrelationID, nil, pending, append(finalFailures, immediateTransportFailures(pending)...), nil
 	}
+	mmeS11TEID := ue.LocalS11TEID
+	if mmeS11TEID == 0 {
+		for _, pdn := range ue.PDNs {
+			if pdn != nil && pdn.SGWAddress == sgwAddr && pdn.SGWC_TEID == sgwcTEID && pdn.LocalS11TEID != 0 {
+				mmeS11TEID = pdn.LocalS11TEID
+				break
+			}
+		}
+	}
+	if mmeS11TEID == 0 {
+		return "", nil, nil, nil, fmt.Errorf("E-RAB modification MBR requires expected MME S11 TEID")
+	}
+	pending.SGWAddress = sgwAddr
+	pending.SGWCTEID = sgwcTEID
+	pending.MMES11TEID = mmeS11TEID
 	req := &gtpv2.ModifyBearerRequest{
-		SGWAddress:    sgwAddr,
-		SGWC_TEID:     sgwcTEID,
-		Bearers:       mbrBearers,
-		RATType:       gtpv2.RATTypeEUTRAN,
-		CorrelationID: pending.CorrelationID,
+		SGWAddress:         sgwAddr,
+		SGWC_TEID:          sgwcTEID,
+		Bearers:            mbrBearers,
+		RATType:            gtpv2.RATTypeEUTRAN,
+		CorrelationID:      pending.CorrelationID,
+		ExpectedMMES11TEID: mmeS11TEID,
 	}
 	return pending.CorrelationID, req, pending, finalFailures, nil
 }
@@ -255,25 +293,67 @@ func desiredOrCurrentBearerTransportLocked(ue *uecontext.Context, ebi uint8, des
 }
 
 func (s *Server) handlePendingERABModificationMBRResult(mmeUEID uint32, correlationID string, resp *gtpv2.ModifyBearerResponse, err error) bool {
-	v, ok := s.pendingERABModificationInds.LoadAndDelete(correlationID)
+	v, ok := s.pendingERABModificationInds.Load(correlationID)
 	if !ok {
 		return false
 	}
-	pending := v.(*pendingERABModificationIndication)
+	pending, ok := v.(*pendingERABModificationIndication)
+	if !ok || pending == nil {
+		s.pendingERABModificationInds.CompareAndDelete(correlationID, v)
+		return true
+	}
+	if pending.MMEUEID != mmeUEID {
+		// Preserve the real owner for its exact callback.  A mismatched callback
+		// is consumed and cannot fall through to an access PDN.
+		return true
+	}
+	if !erabModificationEnvelopeExact(pending, resp, err) {
+		// Preserve the real owner for an exact callback. A timeout/decode result
+		// carries an envelope; only a synchronous local SendMBR error may be nil.
+		return true
+	}
+	ue, _, releaseOperation, admitted := s.beginAsyncUEOperation(mmeUEID, "erab-modification-indication-mbr", func(candidate *uecontext.Context) bool {
+		return candidate == pending.UE && candidate.MMEUES1APID == pending.MMEUEID &&
+			candidate.ENBS1APID == pending.ENBUEID && candidate.ENBGlobalID == pending.RemoteAddr &&
+			candidate.S1AssociationEpoch == pending.AssociationEpoch &&
+			candidate.S1BindingGeneration == pending.BindingGeneration && hasActiveS1BindingLocked(candidate) &&
+			s.pendingERABModificationInds.CompareAndDelete(correlationID, pending)
+	})
+	if !admitted {
+		// A terminal/reset/replacement winner makes this result stale. Delete only
+		// the exact owner; never reply on a reused numeric ID or association.
+		s.pendingERABModificationInds.CompareAndDelete(correlationID, pending)
+		return true
+	}
+	defer releaseOperation()
 	successful, failed, toRelease := evaluateERABModificationMBRResult(pending, resp, err)
 	if err == nil && resp != nil {
-		s.commitSuccessfulERABModificationState(mmeUEID, pending, resp, toRelease)
+		s.commitSuccessfulERABModificationState(ue, pending, resp, toRelease)
 	}
 	sort.Slice(successful, func(i, j int) bool { return successful[i] < successful[j] })
 	sort.Slice(failed, func(i, j int) bool { return failed[i].EBI < failed[j].EBI })
 	sort.Slice(toRelease, func(i, j int) bool { return toRelease[i] < toRelease[j] })
-	if sendErr := s.sendERABModificationConfirm(pending.RemoteAddr, pending.MMEUEID, pending.ENBUEID, successful, failed, toRelease); sendErr != nil {
+	if sendErr := s.sendERABModificationConfirm(pending.RemoteAddr, pending.AssociationEpoch, pending.MMEUEID, pending.ENBUEID, successful, failed, toRelease); sendErr != nil {
 		s.log.Warn("s1ap: E-RAB Modification Confirm send failed",
 			zap.Uint32("mme_ue_id", mmeUEID),
 			zap.String("correlation_id", correlationID),
 			zap.Error(sendErr))
 	}
 	return true
+}
+
+func erabModificationEnvelopeExact(pending *pendingERABModificationIndication, resp *gtpv2.ModifyBearerResponse, callbackErr error) bool {
+	if pending == nil {
+		return false
+	}
+	if resp == nil {
+		return callbackErr != nil
+	}
+	headerExact := resp.ResponseHeaderTEID == pending.MMES11TEID ||
+		(callbackErr != nil && resp.ResponseHeaderTEID == 0)
+	return resp.Peer == pending.SGWAddress && resp.SeqNum != 0 &&
+		resp.RequestedSGWCTEID == pending.SGWCTEID &&
+		resp.ExpectedMMES11TEID == pending.MMES11TEID && headerExact
 }
 
 func evaluateERABModificationMBRResult(pending *pendingERABModificationIndication, resp *gtpv2.ModifyBearerResponse, err error) ([]uint8, []erabModificationFailure, []uint8) {
@@ -317,13 +397,13 @@ func evaluateERABModificationMBRResult(pending *pendingERABModificationIndicatio
 	return successful, dedupeERABModificationFailures(failed), toRelease
 }
 
-func (s *Server) commitSuccessfulERABModificationState(mmeUEID uint32, pending *pendingERABModificationIndication, resp *gtpv2.ModifyBearerResponse, toRelease []uint8) {
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
-	if !ok {
-		return
-	}
+func (s *Server) commitSuccessfulERABModificationState(ue *uecontext.Context, pending *pendingERABModificationIndication, resp *gtpv2.ModifyBearerResponse, toRelease []uint8) {
 	ue.Lock()
 	defer ue.Unlock()
+	commitSuccessfulERABModificationStateLocked(ue, pending, resp, toRelease)
+}
+
+func commitSuccessfulERABModificationStateLocked(ue *uecontext.Context, pending *pendingERABModificationIndication, resp *gtpv2.ModifyBearerResponse, toRelease []uint8) {
 	for _, result := range resp.ModifiedBearers {
 		if result.Cause != 0 && result.Cause != gtpv2.CauseRequestAccepted && result.Cause != gtpv2.CauseRequestAcceptedPartially {
 			continue
@@ -543,7 +623,7 @@ func decodeERABModificationIndicationItem(data []byte) (erabModificationIndicati
 	}, nil
 }
 
-func (s *Server) sendERABModificationConfirm(remoteAddr string, mmeUEID uint32, enbUEID uint32, successful []uint8, failed []erabModificationFailure, toRelease []uint8) error {
+func (s *Server) sendERABModificationConfirm(remoteAddr string, associationEpoch uint64, mmeUEID uint32, enbUEID uint32, successful []uint8, failed []erabModificationFailure, toRelease []uint8) error {
 	ieList := []pdu.ProtocolIE{
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeENBUEApID(enbUEID)},
@@ -569,7 +649,7 @@ func (s *Server) sendERABModificationConfirm(remoteAddr string, mmeUEID uint32, 
 			Value:       encodeERABFailureList(erabFailuresFromEBIs(toRelease, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkNormalRelease)),
 		})
 	}
-	return s.sendToAddr(remoteAddr, pdu.BuildSuccessfulOutcome(pdu.ProcERABModificationIndication, aper.CriticalityReject, ieList))
+	return s.sendToAssociationConfirmed(remoteAddr, associationEpoch, pdu.BuildSuccessfulOutcome(pdu.ProcERABModificationIndication, aper.CriticalityReject, ieList), s1ReplacementSCTPWriteTimeout)
 }
 
 func encodeERABModificationConfirmSuccessList(ebis []uint8) []byte {

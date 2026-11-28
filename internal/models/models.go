@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package models
 
 import "time"
@@ -92,6 +94,7 @@ type SessionRecoveryRecord struct {
 	PDNType           string     `gorm:"column:pdn_type;size:32" json:"pdn_type,omitempty"`
 	UEIPv4            string     `gorm:"column:ue_ipv4;size:15" json:"ue_ipv4,omitempty"`
 	UEIPv6            string     `gorm:"column:ue_ipv6;size:39" json:"ue_ipv6,omitempty"`
+	IPv6PrefixLength  uint8      `gorm:"column:ipv6_prefix_length" json:"ipv6_prefix_length,omitempty"`
 	DefaultEBI        uint8      `gorm:"column:default_ebi" json:"default_ebi,omitempty"`
 	LinkedEBI         uint8      `gorm:"column:linked_ebi" json:"linked_ebi,omitempty"`
 	BearerSummaryJSON string     `gorm:"column:bearer_summary_json;type:jsonb" json:"bearer_summary_json,omitempty"`
@@ -146,20 +149,5 @@ func AllModels() []interface{} {
 		&SessionRecoveryRecord{},
 		&RecoveryEvent{},
 		&ENBRegistration{},
-		&MMEState{},
 	}
 }
-
-// MMEState holds small per-instance values that must survive a restart,
-// keyed by name (e.g. the GTPv2-C Restart Counter).
-type MMEState struct {
-	Key       string    `gorm:"column:state_key;primaryKey;size:64" json:"key"`
-	Value     string    `gorm:"column:value;size:255" json:"value"`
-	UpdatedAt time.Time `gorm:"column:updated_at" json:"updated_at"`
-}
-
-func (MMEState) TableName() string { return "mme_state" }
-
-// MMEStateGTPCRestartCounter is the MMEState key of the GTPv2-C Restart
-// Counter (TS 23.007 §18).
-const MMEStateGTPCRestartCounter = "gtpc_restart_counter"

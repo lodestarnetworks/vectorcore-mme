@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import (
@@ -25,6 +27,7 @@ const (
 type AttachRequest struct {
 	AttachType          uint8
 	NASKeySetIdentifier uint8
+	NASKeySetTSC        uint8  // 0=native EPS security context, 1=mapped
 	EPS_MobileIdentity  []byte // raw mobile identity (GUTI, IMSI, etc.)
 	IdentityType        uint8  // parsed from EPS_MobileIdentity
 	IMSI                string // set if IdentityType == IMSI
@@ -60,19 +63,19 @@ type AttachAcceptParams struct {
 	GUTI                     *GUTI
 	ESMContainer             []byte
 	EPSNetworkFeatureSupport *EPSNetworkFeatureSupport
+	EmergencyNumberListIE    []byte
 	AdditionalUpdateResult   *uint8
-	// LAI is the real SGs-assigned location area identification (TS 24.301
-	// §8.2.1.3), included only for a genuine combined attach where an SGs
-	// Location Update actually succeeded. It is deliberately distinct from
-	// the SGd-only "combined" result, which never carries a LAI.
+	// LAI is either the SGs-assigned location area or an explicitly reserved
+	// non-broadcast LAI for SMS in MME (TS 24.301 5.5.1.3.4.2).
 	LAI *LAI
 	// NewTMSI is a VLR-assigned TMSI (from SGsAP-LOCATION-UPDATE-ACCEPT)
 	// relayed to the UE via the "MS identity" IE, TS 29.118 §5.2.2.3. Only
 	// meaningful alongside LAI - a CS-domain identity means nothing to a UE
 	// without an SGs association.
 	NewTMSI *uint32
-	// EMMCause explains an "EPS only" result to a combined attach (TS 24.301
-	// §5.5.1.3.4.3), e.g. #16 when the SGs Location Update timed out.
+	// EMMCause explains why a requested combined EPS/IMSI attach was accepted
+	// for EPS services only. TS 24.301 section 5.5.1.3.4.3 requires a defined
+	// non-EPS outcome; omitting it is an abnormal case at the UE.
 	EMMCause *uint8
 }
 
@@ -88,6 +91,7 @@ func DecodeAttachRequest(data []byte) (*AttachRequest, error) {
 	// Byte 0: EPS attach type (bits 2:0) + NAS key set identifier (bits 6:4)
 	ar.AttachType = data[offset] & 0x07
 	ar.NASKeySetIdentifier = (data[offset] >> 4) & 0x07
+	ar.NASKeySetTSC = (data[offset] >> 7) & 0x01
 	offset++
 
 	// Old GUTI or IMSI (EPS mobile identity)
@@ -96,6 +100,9 @@ func DecodeAttachRequest(data []byte) (*AttachRequest, error) {
 	}
 	mobileIDLen := int(data[offset])
 	offset++
+	if mobileIDLen == 0 {
+		return nil, fmt.Errorf("emm: Attach Request mobile identity is empty")
+	}
 	if offset+mobileIDLen > len(data) {
 		return nil, fmt.Errorf("emm: Attach Request mobile identity truncated")
 	}
@@ -291,8 +298,10 @@ func EncodeAttachAcceptWithParams(params AttachAcceptParams) []byte {
 		b = append(b, 0x23, byte(len(msIdentity)))
 		b = append(b, msIdentity...)
 	}
-	// EMM cause (optional, IEI 0x53, TV, TS 24.301 Table 8.2.1.1).
+
 	if params.EMMCause != nil {
+		// EMM cause is a one-octet TV IE (IEI 0x53). Keep it in the
+		// specification order: after MS identity and before T3402.
 		b = append(b, 0x53, *params.EMMCause)
 	}
 
@@ -302,6 +311,10 @@ func EncodeAttachAcceptWithParams(params AttachAcceptParams) []byte {
 
 	if params.T3423 != nil {
 		b = append(b, 0x59, *params.T3423)
+	}
+
+	if len(params.EmergencyNumberListIE) > 0 {
+		b = append(b, params.EmergencyNumberListIE...)
 	}
 
 	if params.EPSNetworkFeatureSupport != nil {

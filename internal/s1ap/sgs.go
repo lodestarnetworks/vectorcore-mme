@@ -1,17 +1,48 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/vectorcore/mme/internal/metrics"
-	nas "github.com/vectorcore/mme/internal/nas"
 	"github.com/vectorcore/mme/internal/nas/emm"
 	"github.com/vectorcore/mme/internal/sgsap"
 	"github.com/vectorcore/mme/internal/uecontext"
 )
+
+const (
+	sgsDeferredDetachTimerName = "SGS_DEFERRED_DETACH"
+	sgsLocationUpdateTimerName = "SGS_LOCATION_UPDATE"
+)
+
+// sgsVLRLifecycle separates the stable configured VLR name from one concrete
+// SCTP/reset epoch.  UE-level SGs state may retain the name across reconnects,
+// but no request or completion from an earlier epoch may be applied afterward.
+// A bounded SGs write holds RLock; loss/Reset takes Lock before advancing the
+// generation, so the wire outcome and invalidation have one deterministic
+// order without holding a UE or Manager lock over network I/O.
+type sgsVLRLifecycle struct {
+	mu         sync.RWMutex
+	generation uint64
+}
+
+func (s *Server) sgsVLRLifecycle(vlrName string) *sgsVLRLifecycle {
+	candidate := &sgsVLRLifecycle{generation: 1}
+	actual, _ := s.sgsVLRLifecycles.LoadOrStore(vlrName, candidate)
+	return actual.(*sgsVLRLifecycle)
+}
+
+func (s *Server) t3450Duration() time.Duration {
+	if s.t3450DurationOverride > 0 {
+		return s.t3450DurationOverride
+	}
+	return 6 * time.Second
+}
 
 // decodeNASPLMN decodes a PLMN in NAS TBCD digit order (the order ue.TAI.PLMN
 // and every other NAS-layer PLMN in this MME is stored in - see
@@ -60,59 +91,59 @@ func (s *Server) MMEFQDNForSGs() string {
 // tauAcceptResultForRequest, which report a genuine combined result with a
 // real LAI only once this succeeds).
 func (s *Server) maybeSendSGsLocationUpdateRequest(ue *uecontext.Context, combinedRequested, smsOnlyRequested bool, updateType sgsap.EPSLocationUpdateType) {
-	s.startSGsLocationUpdate(ue, combinedRequested, smsOnlyRequested, updateType, nil)
-}
-
-// startSGsLocationUpdate starts the SGs Location Update for non-EPS services
-// (TS 29.118 §5.2.2.2). It returns true when an LU is now in flight; onDone
-// (if non-nil) then runs exactly once when the LU is accepted, rejected or
-// times out. It returns false, without running onDone, when no LU is
-// needed or possible; the caller continues immediately.
-func (s *Server) startSGsLocationUpdate(ue *uecontext.Context, combinedRequested, smsOnlyRequested bool, updateType sgsap.EPSLocationUpdateType, onDone func()) bool {
-	if !s.sgsCfg.Enabled || (!combinedRequested && !smsOnlyRequested) {
-		return false
+	if ue == nil || !s.sgsCfg.Enabled || (!combinedRequested && !smsOnlyRequested) {
+		return
 	}
 	ue.Lock()
-	imsi := ue.IMSI
-	tai := ue.TAI
-	imeisv := ue.IMEISV
-	notIdle := ue.SGsState == uecontext.SGsUEAssociated || ue.SGsState == uecontext.SGsUELAUpdateRequested
 	mmeUEID := ue.MMEUES1APID
-	psOnly := ue.PSOnlySubscription()
 	ue.Unlock()
-	if imsi == "" || tai == nil || notIdle {
-		return false
+	owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "sgs-location-update", func(candidate *uecontext.Context) bool {
+		return candidate == ue && candidate.SGsState == uecontext.SGsUENull
+	})
+	if !ok {
+		return
+	}
+	defer release()
+	owner.Lock()
+	imsi := owner.IMSI
+	tai := owner.TAI
+	imeisv := owner.IMEISV
+	psOnly := owner.PSOnlySubscription()
+	owner.Unlock()
+	if imsi == "" || tai == nil {
+		return
 	}
 	if psOnly {
 		// TS 23.272 Annex C.8.1: for a PS-only subscription (Network-Access-Mode
 		// = ONLY_PACKET) the MME shall not establish any SGs association.
-		return false
+		return
 	}
 
 	mcc, mnc, err := decodeNASPLMN(tai.PLMN)
 	if err != nil {
 		s.log.Warn("sgs: cannot derive PLMN for Location Update", zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
-		return false
+		return
 	}
 	mapping, ok := s.vlr.LookupVLR(mcc, mnc, tai.TAC)
 	if !ok {
 		s.log.Debug("sgs: no VLR mapped for TAI, skipping Location Update",
 			zap.Uint32("mme_ue_id", mmeUEID), zap.String("mcc", mcc), zap.String("mnc", mnc), zap.Uint16("tac", tai.TAC))
-		return false
+		return
 	}
 	if !s.vlr.Available(mapping.VLR) {
 		s.log.Debug("sgs: VLR association not yet up, skipping Location Update",
 			zap.Uint32("mme_ue_id", mmeUEID), zap.String("vlr_name", mapping.VLR))
-		ue.Lock()
-		ue.SGsLUFailCause = emm.CauseMSCNotReachable
-		ue.Unlock()
-		return false
+		return
 	}
+	vlrLifecycle := s.sgsVLRLifecycle(mapping.VLR)
+	vlrLifecycle.mu.RLock()
+	defer vlrLifecycle.mu.RUnlock()
+	vlrGeneration := vlrLifecycle.generation
 
 	laiPLMN, err := sgsap.EncodePLMN(mapping.LAI.MCC, mapping.LAI.MNC)
 	if err != nil {
 		s.log.Warn("sgs: invalid configured LAI PLMN", zap.String("vlr_name", mapping.VLR), zap.Error(err))
-		return false
+		return
 	}
 	req := sgsap.LocationUpdateRequest{
 		IMSI:       imsi,
@@ -125,57 +156,54 @@ func (s *Server) startSGsLocationUpdate(ue *uecontext.Context, combinedRequested
 		req.IMEISV = imeisv
 	}
 
-	ue.Lock()
-	ue.SGsState = uecontext.SGsUELAUpdateRequested
-	ue.SGsVLRName = mapping.VLR
-	ue.SGsLUFailCause = 0
-	ue.SGsLUWaiter = onDone
-	ue.Unlock()
-
-	if err := s.vlr.SendLocationUpdateRequest(mapping.VLR, req); err != nil {
-		s.log.Warn("sgs: Location Update Request failed to send", zap.Uint32("mme_ue_id", mmeUEID), zap.String("vlr_name", mapping.VLR), zap.Error(err))
-		ue.Lock()
-		ue.SGsState = uecontext.SGsUENull
-		ue.SGsLUFailCause = emm.CauseMSCNotReachable
-		ue.SGsLUWaiter = nil
-		ue.Unlock()
-		return false
+	owner.S1ProcedureDispatchMu.Lock()
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	valid := indexedOK && indexed == owner && owner.S1BindingGeneration == bindingGeneration &&
+		!owner.S1ResetPending && !owner.S1TerminalRemovalPending && owner.SGsState == uecontext.SGsUENull
+	if !valid {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		owner.S1ProcedureDispatchMu.Unlock()
+		return
 	}
-	metrics.SGsLocationUpdateRequestsTotal.WithLabelValues("sent").Inc()
-	s.log.Info("sgs: Location Update Request sent", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.String("vlr_name", mapping.VLR))
+	owner.SGsLocationUpdateGeneration++
+	generation := owner.SGsLocationUpdateGeneration
+	owner.SGsState = uecontext.SGsUELAUpdateRequested
+	owner.SGsVLRName = mapping.VLR
+	owner.SGsVLRGeneration = vlrGeneration
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
 
+	sendErr := s.vlr.SendLocationUpdateRequest(mapping.VLR, req)
+	owner.Lock()
+	stillOwned := owner.SGsState == uecontext.SGsUELAUpdateRequested && owner.SGsVLRName == mapping.VLR &&
+		owner.SGsVLRGeneration == vlrGeneration && owner.SGsLocationUpdateGeneration == generation
+	if sendErr != nil {
+		if stillOwned {
+			owner.SGsLocationUpdateGeneration++
+			owner.SGsState = uecontext.SGsUENull
+			owner.StopTimer(sgsLocationUpdateTimerName)
+		}
+		owner.Unlock()
+		owner.S1ProcedureDispatchMu.Unlock()
+		s.log.Warn("sgs: Location Update Request failed to send", zap.Uint32("mme_ue_id", mmeUEID), zap.String("vlr_name", mapping.VLR), zap.Error(sendErr))
+		return
+	}
 	timeout := s.sgsCfg.RequestTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	time.AfterFunc(timeout, func() { s.expireSGsLocationUpdate(mmeUEID, mapping.VLR) })
-	return true
-}
-
-// finishSGsLocationUpdate runs the continuation parked on the UE's
-// Location Update, if any, outside the UE lock.
-func (s *Server) finishSGsLocationUpdate(ue *uecontext.Context) {
-	ue.Lock()
-	waiter := ue.SGsLUWaiter
-	ue.SGsLUWaiter = nil
-	ue.Unlock()
-	if waiter != nil {
-		waiter()
+	if stillOwned {
+		owner.StartTimer(sgsLocationUpdateTimerName, timeout, func() {
+			s.expireSGsLocationUpdateOwned(mmeUEID, owner, mapping.VLR, generation)
+		})
 	}
-}
-
-// emmCauseForSGsLUReject maps a VLR's SGsAP-LOCATION-UPDATE-REJECT cause (a
-// TS 24.008 MM cause) to the EMM cause of an "EPS services only" combined
-// result (TS 29.118 §5.2.2.4, TS 24.301 §5.5.1.3.4.3). Causes without an
-// EPS-only meaning become #17 Network failure, which makes the UE retry the
-// combined procedure after T3411 rather than giving up on the CS domain.
-func emmCauseForSGsLUReject(cause uint8) uint8 {
-	switch cause {
-	case emm.CauseIMSIUnknownInHSS, emm.CauseMSCNotReachable, emm.CauseNetworkFailure,
-		emm.CauseCSDomainNotAvailable, emm.CauseCongestion:
-		return cause
-	}
-	return emm.CauseNetworkFailure
+	owner.Unlock()
+	owner.S1ProcedureDispatchMu.Unlock()
+	metrics.SGsLocationUpdateRequestsTotal.WithLabelValues("sent").Inc()
+	s.log.Info("sgs: Location Update Request sent", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.String("vlr_name", mapping.VLR))
 }
 
 // expireSGsLocationUpdate reverts a UE to SGs-NULL if no Location Update
@@ -187,21 +215,44 @@ func (s *Server) expireSGsLocationUpdate(mmeUEID uint32, vlrName string) {
 		return
 	}
 	ue.Lock()
-	if ue.SGsState != uecontext.SGsUELAUpdateRequested || ue.SGsVLRName != vlrName {
-		ue.Unlock()
+	generation := ue.SGsLocationUpdateGeneration
+	ue.Unlock()
+	s.expireSGsLocationUpdateOwned(mmeUEID, ue, vlrName, generation)
+}
+
+func (s *Server) expireSGsLocationUpdateOwned(mmeUEID uint32, ue *uecontext.Context, vlrName string, generation uint64) {
+	owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "sgs-location-update-expiry", func(candidate *uecontext.Context) bool {
+		return candidate == ue && candidate.SGsState == uecontext.SGsUELAUpdateRequested &&
+			candidate.SGsVLRName == vlrName && candidate.SGsLocationUpdateGeneration == generation
+	})
+	if !ok {
 		return
 	}
-	ue.SGsState = uecontext.SGsUENull
-	ue.SGsRejectCause = 0
-	ue.SGsRejectAt = time.Now().UTC()
-	// TS 29.118 §5.2.2.5: Ts6-1 expiry is reported as "MSC temporarily not
-	// reachable".
-	ue.SGsLUFailCause = emm.CauseMSCNotReachable
-	imsi := ue.IMSI
-	ue.Unlock()
+	defer release()
+	owner.S1ProcedureDispatchMu.Lock()
+	defer owner.S1ProcedureDispatchMu.Unlock()
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	valid := indexedOK && indexed == owner && owner.S1BindingGeneration == bindingGeneration &&
+		!owner.S1ResetPending && !owner.S1TerminalRemovalPending &&
+		owner.SGsState == uecontext.SGsUELAUpdateRequested && owner.SGsVLRName == vlrName &&
+		owner.SGsLocationUpdateGeneration == generation
+	if !valid {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return
+	}
+	owner.SGsLocationUpdateGeneration++
+	owner.SGsState = uecontext.SGsUENull
+	owner.SGsRejectCause = 0
+	owner.SGsRejectAt = time.Now().UTC()
+	owner.StopTimer(sgsLocationUpdateTimerName)
+	imsi := owner.IMSI
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
 	metrics.SGsLocationUpdateRequestsTotal.WithLabelValues("timeout").Inc()
 	s.log.Warn("sgs: Location Update timed out", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.String("vlr_name", vlrName))
-	s.finishSGsLocationUpdate(ue)
 }
 
 // sendSGsDetachIndicationForUE sends the SGsAP EPS or IMSI Detach
@@ -254,18 +305,27 @@ func (s *Server) sendSGsDetachIndicationForUE(ue *uecontext.Context, vlrName, im
 // back until SGsAP-IMSI-DETACH-ACK arrives (HandleIMSIDetachAck) or the SGs
 // request timeout elapses, whichever comes first (TS 29.118 §5.5.2.2/
 // §5.5.2.3(ii): if no ack arrives, send the confirmation anyway).
-func (s *Server) deferDetachAcceptForIMSIDetachAck(ue *uecontext.Context, mmeUEID, enbUEID uint32, enbAddr string, payload []byte, log *zap.Logger) {
+func (s *Server) deferDetachAcceptForIMSIDetachAck(ue *uecontext.Context, mmeUEID, enbUEID uint32, enbAddr string, associationEpoch uint64, dlNASCount uint32, payload []byte, log *zap.Logger) {
 	ue.Lock()
-	ue.SGsPendingDetachAccept = &uecontext.SGsPendingDetachAccept{
-		MMEUEID: mmeUEID, ENBUEID: enbUEID, ENBAddr: enbAddr, Payload: payload,
+	if ue.SGsDeferredDetachGeneration != ^uint64(0) {
+		ue.SGsDeferredDetachGeneration++
 	}
-	ue.Unlock()
+	generation := ue.SGsDeferredDetachGeneration
+	bindingGeneration := ue.S1BindingGeneration
+	ue.SGsPendingDetachAccept = &uecontext.SGsPendingDetachAccept{
+		MMEUEID: mmeUEID, ENBUEID: enbUEID, ENBAddr: enbAddr, AssociationEpoch: associationEpoch,
+		BindingGeneration: bindingGeneration, Generation: generation, DLNASCount: dlNASCount,
+		Payload: append([]byte(nil), payload...),
+	}
 
 	timeout := s.sgsCfg.RequestTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	time.AfterFunc(timeout, func() { s.completeDeferredDetach(mmeUEID, "timeout", log) })
+	ue.StartTimer(sgsDeferredDetachTimerName, timeout, func() {
+		s.completeDeferredDetachOwned(mmeUEID, ue, generation, "timeout", log)
+	})
+	ue.Unlock()
 }
 
 // completeDeferredDetach sends a withheld Detach Accept and releases the S1
@@ -278,18 +338,122 @@ func (s *Server) completeDeferredDetach(mmeUEID uint32, reason string, log *zap.
 	}
 	ue.Lock()
 	pending := ue.SGsPendingDetachAccept
-	ue.SGsPendingDetachAccept = nil
+	var generation uint64
+	if pending != nil {
+		generation = pending.Generation
+	}
 	ue.Unlock()
-	if pending == nil {
+	if generation == 0 {
 		return
 	}
-	s.sendDownlinkNASTransport(pending.ENBAddr, pending.MMEUEID, pending.ENBUEID, pending.Payload)
-	ue.Lock()
-	ue.DLNASCount.Increment()
-	ue.Unlock()
+	s.completeDeferredDetachOwned(mmeUEID, ue, generation, reason, log)
+}
+
+// completeDeferredDetachOwned atomically claims one immutable SGs deferred
+// Detach owner. The Manager operation lifetime keeps external removal behind
+// its two bounded exact-association writes; generation and full S1 tuple checks
+// make ACK/timeout, Reset, reconnect and stopped-timer ABA races harmless.
+func (s *Server) completeDeferredDetachOwned(mmeUEID uint32, owner *uecontext.Context, generation uint64, reason string, log *zap.Logger) {
+	lifetime, ok := s.ueManager.AcquireOperationLifetime(owner)
+	if !ok {
+		return
+	}
+	claimed := false
+	owner.S1ProcedureDispatchMu.Lock()
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	pending := owner.SGsPendingDetachAccept
+	if indexedOK && indexed == owner && lifetime.Valid() && pending != nil &&
+		pending.Generation == generation && owner.SGsDeferredDetachGeneration == generation &&
+		pending.MMEUEID == mmeUEID && pending.BindingGeneration == owner.S1BindingGeneration &&
+		pending.ENBAddr == owner.ENBGlobalID && pending.AssociationEpoch == owner.S1AssociationEpoch &&
+		pending.ENBUEID == owner.ENBS1APID && owner.S1TerminalRemovalPending &&
+		owner.S1TerminalNetworkDetachPending && owner.S1TerminalAwaitReleaseComplete &&
+		!owner.S1ResetPending && s.s1Replacements[owner] == nil {
+		owner.SGsPendingDetachAccept = nil
+		owner.StopTimer(sgsDeferredDetachTimerName)
+		owner.S1AssociationOperations++
+		claimed = true
+	}
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
+	owner.S1ProcedureDispatchMu.Unlock()
+	if !claimed {
+		lifetime.Release()
+		return
+	}
+	defer s.finishUEAssociationOperationWithLifetime(owner, lifetime)
+	if s.afterSGsDeferredDetachAdmitted != nil {
+		s.afterSGsDeferredDetachAdmitted(owner, generation, lifetime)
+	}
+
+	tuple := s1AccessTuple{
+		Remote: pending.ENBAddr, AssociationEpoch: pending.AssociationEpoch,
+		MMEID: pending.MMEUEID, ENBID: pending.ENBUEID, HasMMEID: true, HasENBID: true,
+	}
+	dispatchCurrent := func(retireDLCount bool) (bool, bool) {
+		s.s1ReplacementMu.Lock()
+		owner.Lock()
+		indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+		reset := owner.S1ResetPending
+		valid := indexedOK && indexed == owner && lifetime.Valid() && !reset &&
+			owner.SGsDeferredDetachGeneration == generation && owner.S1BindingGeneration == pending.BindingGeneration &&
+			owner.ENBGlobalID == pending.ENBAddr && owner.S1AssociationEpoch == pending.AssociationEpoch &&
+			owner.ENBS1APID == pending.ENBUEID && owner.S1TerminalRemovalPending &&
+			owner.S1TerminalNetworkDetachPending && owner.S1TerminalAwaitReleaseComplete &&
+			s.s1Replacements[owner] == nil && (!retireDLCount || uint32(owner.DLNASCount) == pending.DLNASCount)
+		if valid && retireDLCount {
+			// The exact terminal owner has won the dispatch mutex and the final
+			// Reset/lifetime/binding check. Retire the key stream before the PDU
+			// can enter SCTP and never roll it back on an admitted/ambiguous write.
+			owner.DLNASCount.Increment()
+		}
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return valid, reset
+	}
+	if s.beforeSGsDeferredDetachNAS != nil {
+		s.beforeSGsDeferredDetachNAS(owner, generation)
+	}
+	owner.S1ProcedureDispatchMu.Lock()
+	valid, reset := dispatchCurrent(true)
+	if !valid {
+		owner.S1ProcedureDispatchMu.Unlock()
+		if !reset {
+			s.requestNetworkDetach(owner)
+		}
+		return
+	}
+	if err := s.sendS1ReplacementDownlinkNAS(tuple, pending.Payload); err != nil {
+		owner.S1ProcedureDispatchMu.Unlock()
+		log.Warn("s1ap: deferred Detach Accept exact send failed", zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
+		s.requestNetworkDetach(owner)
+		return
+	}
+	owner.S1ProcedureDispatchMu.Unlock()
 	log.Info("s1ap: Detach Accept sent (deferred SGsAP-IMSI-DETACH-ACK wait completed)",
-		zap.Uint32("mme_ue_id", mmeUEID), zap.String("reason", reason))
-	s.sendDetachUEContextReleaseCommand(ue, pending.ENBAddr, pending.MMEUEID, pending.ENBUEID)
+		zap.Uint32("mme_ue_id", mmeUEID), zap.String("reason", reason), zap.Uint64("deferred_detach_generation", generation))
+	if s.beforeSGsDeferredDetachRelease != nil {
+		s.beforeSGsDeferredDetachRelease(owner, generation)
+	}
+	owner.S1ProcedureDispatchMu.Lock()
+	valid, reset = dispatchCurrent(false)
+	if !valid {
+		owner.S1ProcedureDispatchMu.Unlock()
+		if !reset {
+			s.requestNetworkDetach(owner)
+		}
+		return
+	}
+	if err := s.sendUEContextReleaseCommandConfirmed(pending.ENBAddr, pending.AssociationEpoch,
+		pending.MMEUEID, pending.ENBUEID, s1ReplacementSCTPWriteTimeout); err != nil {
+		owner.S1ProcedureDispatchMu.Unlock()
+		log.Warn("s1ap: deferred Detach exact release failed", zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
+		s.requestNetworkDetach(owner)
+		return
+	}
+	owner.S1ProcedureDispatchMu.Unlock()
 }
 
 // --- vlr.Handler implementation ---
@@ -307,12 +471,41 @@ func (s *Server) HandleLocationUpdateAccept(vlrName string, a *sgsap.LocationUpd
 		s.log.Warn("sgs: LOCATION-UPDATE-ACCEPT for unknown IMSI", zap.String("vlr_name", vlrName))
 		return
 	}
-	lai := a.LAI
 	ue.Lock()
-	ue.SGsState = uecontext.SGsUEAssociated
-	ue.SGsVLRName = vlrName
-	ue.SGsLAI = &lai
-	ue.SGsAssociatedAt = time.Now().UTC()
+	mmeUEID := ue.MMEUES1APID
+	ue.Unlock()
+	owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "sgs-location-update-accept", func(candidate *uecontext.Context) bool {
+		return candidate == ue && candidate.SGsState == uecontext.SGsUELAUpdateRequested && candidate.SGsVLRName == vlrName
+	})
+	if !ok {
+		return
+	}
+	defer release()
+	vlrLifecycle := s.sgsVLRLifecycle(vlrName)
+	vlrLifecycle.mu.RLock()
+	defer vlrLifecycle.mu.RUnlock()
+	vlrGeneration := vlrLifecycle.generation
+	lai := a.LAI
+	owner.S1ProcedureDispatchMu.Lock()
+	defer owner.S1ProcedureDispatchMu.Unlock()
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !indexedOK || indexed != owner || owner.S1BindingGeneration != bindingGeneration ||
+		owner.S1ResetPending || owner.S1TerminalRemovalPending ||
+		owner.SGsState != uecontext.SGsUELAUpdateRequested || owner.SGsVLRName != vlrName ||
+		owner.SGsVLRGeneration != vlrGeneration {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return
+	}
+	owner.SGsLocationUpdateGeneration++
+	owner.StopTimer(sgsLocationUpdateTimerName)
+	owner.SGsState = uecontext.SGsUEAssociated
+	owner.SGsVLRName = vlrName
+	owner.SGsVLRGeneration = vlrGeneration
+	owner.SGsLAI = &lai
+	owner.SGsAssociatedAt = time.Now().UTC()
 	// TS 29.118 §5.2.2.3: a new TMSI in the Mobile identity IE means the UE
 	// must perform a TMSI reallocation; relay it via the next Attach/TAU
 	// Accept (attachAcceptRegistration/tauAcceptResultForRequest), which is
@@ -322,38 +515,128 @@ func (s *Server) HandleLocationUpdateAccept(vlrName string, a *sgsap.LocationUpd
 	// intentionally not modeled here, matching open5gs's own scope.
 	if a.NewIdentity != nil && a.NewIdentity.Kind == sgsap.MobileIdentityTMSI {
 		tmsi := a.NewIdentity.TMSI
-		ue.SGsPendingNewTMSI = &tmsi
+		owner.SGsPendingNewTMSI = &tmsi
 	}
-	ue.SGsLUFailCause = 0
-	mmeUEID := ue.MMEUES1APID
-	ue.Unlock()
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
 	metrics.SGsLocationUpdateRequestsTotal.WithLabelValues("accepted").Inc()
 	s.log.Info("sgs: Location Update accepted", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", a.IMSI), zap.String("vlr_name", vlrName))
-	s.finishSGsLocationUpdate(ue)
 }
 
-// completeSGsTMSIReallocation sends SGsAP-TMSI-REALLOCATION-COMPLETE for a
-// TMSI just confirmed delivered to the UE (TS 29.118 §5.2.2.3: "when the
-// MME receives the ATTACH COMPLETE or the TRACKING AREA UPDATE COMPLETE
-// message"), and clears the pending state. A no-op if nothing is pending.
-func (s *Server) completeSGsTMSIReallocation(ue *uecontext.Context) {
+type sgsTMSICompletionOwner struct {
+	ue                   *uecontext.Context
+	pending              *uint32
+	generation           uint64
+	vlrName              string
+	vlrGeneration        uint64
+	imsi                 string
+	mmeUEID              uint32
+	lifecycle            *sgsVLRLifecycle
+	lifecycleLeaseActive bool
+}
+
+// claimSGsTMSICompletionLocked atomically converts one NAS Attach/TAU Complete
+// into the exact SGsAP completion dispatch. The caller holds ue.mu and the
+// returned lifecycle read lease; this keeps a VLR loss/Reset from publishing a
+// newer epoch before the bounded send and settlement finish.
+func (s *Server) claimSGsTMSICompletionLocked(ue *uecontext.Context, lifecycle *sgsVLRLifecycle) *sgsTMSICompletionOwner {
+	if ue == nil || lifecycle == nil || ue.SGsSentNewTMSI == nil || ue.SGsTMSICompletionDispatch ||
+		ue.SGsState != uecontext.SGsUEAssociated || ue.SGsVLRName == "" ||
+		ue.SGsVLRGeneration == 0 || ue.SGsVLRGeneration != lifecycle.generation {
+		return nil
+	}
+	ue.SGsTMSICompletionGeneration++
+	owner := &sgsTMSICompletionOwner{
+		ue:                   ue,
+		pending:              ue.SGsSentNewTMSI,
+		generation:           ue.SGsTMSICompletionGeneration,
+		vlrName:              ue.SGsVLRName,
+		vlrGeneration:        lifecycle.generation,
+		imsi:                 ue.IMSI,
+		mmeUEID:              ue.MMEUES1APID,
+		lifecycle:            lifecycle,
+		lifecycleLeaseActive: true,
+	}
+	ue.SGsTMSICompletionDispatch = true
+	return owner
+}
+
+func (s *Server) beginSGsTMSICompletion(ue *uecontext.Context) *sgsTMSICompletionOwner {
+	if ue == nil {
+		return nil
+	}
 	ue.Lock()
-	pending := ue.SGsSentNewTMSI
-	ue.SGsSentNewTMSI = nil
 	vlrName := ue.SGsVLRName
-	imsi := ue.IMSI
-	mmeUEID := ue.MMEUES1APID
 	ue.Unlock()
-	if pending == nil {
+	if vlrName == "" {
+		return nil
+	}
+	lifecycle := s.sgsVLRLifecycle(vlrName)
+	lifecycle.mu.RLock()
+	ue.Lock()
+	owner := s.claimSGsTMSICompletionLocked(ue, lifecycle)
+	ue.Unlock()
+	if owner == nil {
+		lifecycle.mu.RUnlock()
+	}
+	return owner
+}
+
+func (s *Server) finishSGsTMSICompletion(owner *sgsTMSICompletionOwner) {
+	if owner == nil || owner.ue == nil || owner.lifecycle == nil || !owner.lifecycleLeaseActive {
 		return
 	}
-	if err := s.vlr.SendTMSIReallocationComplete(vlrName, imsi); err != nil {
-		s.log.Warn("sgs: failed to send TMSI-REALLOCATION-COMPLETE",
-			zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.String("vlr_name", vlrName), zap.Error(err))
+	defer func() {
+		owner.lifecycleLeaseActive = false
+		owner.lifecycle.mu.RUnlock()
+	}()
+	if s.beforeSGsTMSICompletionSend != nil {
+		s.beforeSGsTMSICompletionSend(owner.ue, owner.generation, owner.vlrGeneration)
+	}
+	err := s.vlr.SendTMSIReallocationComplete(owner.vlrName, owner.imsi)
+	if s.afterSGsTMSICompletionSend != nil {
+		s.afterSGsTMSICompletionSend(owner.ue, owner.generation, owner.vlrGeneration, err)
+	}
+	owner.ue.Lock()
+	exact := owner.ue.SGsTMSICompletionDispatch &&
+		owner.ue.SGsTMSICompletionGeneration == owner.generation &&
+		owner.ue.SGsSentNewTMSI == owner.pending &&
+		owner.ue.SGsVLRName == owner.vlrName &&
+		owner.ue.SGsVLRGeneration == owner.vlrGeneration &&
+		owner.lifecycle.generation == owner.vlrGeneration
+	if exact {
+		owner.ue.SGsTMSICompletionGeneration++
+		owner.ue.SGsTMSICompletionDispatch = false
+		owner.ue.SGsSentNewTMSI = nil
+		if err != nil {
+			// A failed/ambiguous SGsAP completion cannot remain as an immortal
+			// owner. Fail closed to SGs-NULL; the next combined Attach/TAU must
+			// establish a fresh VLR association before carrying another TMSI.
+			owner.ue.SGsPendingNewTMSI = nil
+			owner.ue.SGsLocationUpdateGeneration++
+			owner.ue.StopTimer(sgsLocationUpdateTimerName)
+			owner.ue.SGsState = uecontext.SGsUENull
+			owner.ue.SGsLAI = nil
+			owner.ue.SGsVLRGeneration = 0
+		}
+	}
+	owner.ue.Unlock()
+	if err != nil {
+		s.log.Warn("sgs: failed to send TMSI-REALLOCATION-COMPLETE; exact SGs owner invalidated",
+			zap.Uint32("mme_ue_id", owner.mmeUEID), zap.String("imsi", owner.imsi),
+			zap.String("vlr_name", owner.vlrName), zap.Uint64("vlr_generation", owner.vlrGeneration), zap.Error(err))
 		return
 	}
 	s.log.Info("sgs: TMSI-REALLOCATION-COMPLETE sent",
-		zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.String("vlr_name", vlrName))
+		zap.Uint32("mme_ue_id", owner.mmeUEID), zap.String("imsi", owner.imsi),
+		zap.String("vlr_name", owner.vlrName), zap.Uint64("vlr_generation", owner.vlrGeneration))
+}
+
+// completeSGsTMSIReallocation sends SGsAP-TMSI-REALLOCATION-COMPLETE for a
+// TMSI just confirmed delivered to the UE. It is a no-op unless the UE still
+// owns the exact current VLR association/reset generation.
+func (s *Server) completeSGsTMSIReallocation(ue *uecontext.Context) {
+	s.finishSGsTMSICompletion(s.beginSGsTMSICompletion(ue))
 }
 
 func (s *Server) HandleLocationUpdateReject(vlrName string, r *sgsap.LocationUpdateReject) {
@@ -366,15 +649,36 @@ func (s *Server) HandleLocationUpdateReject(vlrName string, r *sgsap.LocationUpd
 		return
 	}
 	ue.Lock()
-	ue.SGsState = uecontext.SGsUENull
-	ue.SGsRejectCause = r.Cause
-	ue.SGsRejectAt = time.Now().UTC()
-	ue.SGsLUFailCause = emmCauseForSGsLUReject(r.Cause)
 	mmeUEID := ue.MMEUES1APID
 	ue.Unlock()
+	owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "sgs-location-update-reject", func(candidate *uecontext.Context) bool {
+		return candidate == ue && candidate.SGsState == uecontext.SGsUELAUpdateRequested && candidate.SGsVLRName == vlrName
+	})
+	if !ok {
+		return
+	}
+	defer release()
+	owner.S1ProcedureDispatchMu.Lock()
+	defer owner.S1ProcedureDispatchMu.Unlock()
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !indexedOK || indexed != owner || owner.S1BindingGeneration != bindingGeneration ||
+		owner.S1ResetPending || owner.S1TerminalRemovalPending ||
+		owner.SGsState != uecontext.SGsUELAUpdateRequested || owner.SGsVLRName != vlrName {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return
+	}
+	owner.SGsLocationUpdateGeneration++
+	owner.StopTimer(sgsLocationUpdateTimerName)
+	owner.SGsState = uecontext.SGsUENull
+	owner.SGsRejectCause = r.Cause
+	owner.SGsRejectAt = time.Now().UTC()
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
 	metrics.SGsLocationUpdateRequestsTotal.WithLabelValues("rejected").Inc()
 	s.log.Warn("sgs: Location Update rejected", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", r.IMSI), zap.String("vlr_name", vlrName), zap.Uint8("cause", r.Cause))
-	s.finishSGsLocationUpdate(ue)
 }
 
 // HandlePagingRequest implements the MME side of TS 29.118 §5.1.3: if a NAS
@@ -616,29 +920,18 @@ func (s *Server) relayMMInformationToUE(ue *uecontext.Context, mmInformation []b
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	imsi := ue.IMSI
-	enbUEID := ue.ENBS1APID
-	enbAddr := ue.ENBGlobalID
-	intAlg := ue.IntAlg
-	encAlg := ue.EncAlg
-	knasInt := append([]byte(nil), ue.KNASint...)
-	knasEnc := append([]byte(nil), ue.KNASenc...)
-	dlCount := uint32(ue.DLNASCount)
+	securityAvailable := len(ue.KNASint) != 0
 	ue.Unlock()
-	if len(knasInt) == 0 {
+	if !securityAvailable {
 		s.log.Warn("sgs: cannot relay MM Information, NAS security unavailable", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi))
 		return
 	}
 
 	body := append([]byte{emm.PDEPSMobilityMgmt | emm.SecurityHeaderPlain<<4, emm.MsgEMMInformation}, mmInformation...)
-	wrapped, err := nas.EncodeIntegrityAndCiphered(body, intAlg, encAlg, knasInt, knasEnc, dlCount)
-	if err != nil {
-		s.log.Warn("sgs: MM Information encode failed", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.Error(err))
+	if err := s.sendProtectedNAS(ue, body, "SGs MM Information"); err != nil {
+		s.log.Warn("sgs: MM Information exact protected send failed", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.Error(err))
 		return
 	}
-	s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, wrapped)
-	ue.Lock()
-	ue.DLNASCount.Increment()
-	ue.Unlock()
 	s.log.Info("sgs: MM Information relayed to UE", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi))
 }
 
@@ -670,27 +963,66 @@ func (s *Server) HandleStatus(vlrName string, st *sgsap.Status) {
 	s.log.Warn("sgs: STATUS received from VLR", zap.String("vlr_name", vlrName), zap.String("imsi", st.IMSI), zap.Uint8("cause", uint8(st.Cause)))
 }
 
+// invalidateVLREpoch advances the exact VLR lifecycle only after every
+// admitted bounded SGs write has settled, then clears all UE-level owners from
+// the old epoch. No subscriber identifier is retained by the lifecycle map.
+func (s *Server) invalidateVLREpoch(vlrName, reason string) int {
+	lifecycle := s.sgsVLRLifecycle(vlrName)
+	lifecycle.mu.Lock()
+	if lifecycle.generation != ^uint64(0) {
+		lifecycle.generation++
+	}
+	lifecycle.mu.Unlock()
+
+	affected := 0
+	s.ueManager.Range(func(ue *uecontext.Context) bool {
+		lifetime, ok := s.ueManager.AcquireOperationLifetime(ue)
+		if !ok {
+			return true
+		}
+		ue.Lock()
+		owner, ownerOK := s.ueManager.GetByMMEID(ue.MMEUES1APID)
+		if ownerOK && owner == ue && lifetime.Valid() && ue.SGsVLRName == vlrName &&
+			(ue.SGsState != uecontext.SGsUENull || ue.SGsPendingNewTMSI != nil ||
+				ue.SGsSentNewTMSI != nil || ue.SGsTMSICompletionDispatch) {
+			ue.SGsLocationUpdateGeneration++
+			ue.StopTimer(sgsLocationUpdateTimerName)
+			ue.SGsState = uecontext.SGsUENull
+			ue.SGsLAI = nil
+			ue.SGsVLRGeneration = 0
+			ue.SGsPendingNewTMSI = nil
+			ue.SGsSentNewTMSI = nil
+			ue.SGsTMSICompletionGeneration++
+			ue.SGsTMSICompletionDispatch = false
+			affected++
+		}
+		ue.Unlock()
+		lifetime.Release()
+		return true
+	})
+	s.log.Warn("sgs: VLR epoch ended, cleared UE associations",
+		zap.String("vlr_name", vlrName), zap.String("reason", reason), zap.Int("affected_ues", affected))
+	return affected
+}
+
 // OnVLRReset reverts every UE associated with vlrName back to SGs-NULL: the
 // VLR just restarted and has forgotten every SGs association (TS 29.118
 // §4.2.2 note, §5.8.3). It never touches EMM/ECM state.
 func (s *Server) OnVLRReset(vlrName string) {
-	affected := 0
-	s.ueManager.Range(func(ue *uecontext.Context) bool {
-		ue.Lock()
-		if ue.SGsVLRName == vlrName && ue.SGsState != uecontext.SGsUENull {
-			ue.SGsState = uecontext.SGsUENull
-			ue.SGsLAI = nil
-			affected++
-		}
-		ue.Unlock()
-		return true
-	})
-	s.log.Warn("sgs: VLR reset, cleared UE associations", zap.String("vlr_name", vlrName), zap.Int("affected_ues", affected))
+	s.invalidateVLREpoch(vlrName, "reset")
+}
+
+// OnVLRAssociationLoss provides the same epoch boundary before a reconnect can
+// reuse vlrName. Any in-flight bounded SGs write linearises first; all later
+// callbacks from that association are stale.
+func (s *Server) OnVLRAssociationLoss(vlrName string) {
+	s.invalidateVLREpoch(vlrName, "association-loss")
 }
 
 // OnVLRAssociationUp logs the node-level Reset procedure completing. Phase 1
 // relies on the next Attach/TAU to (re)trigger any UE-level Location Update;
 // there is no queued-request backlog to retry here yet.
 func (s *Server) OnVLRAssociationUp(vlrName string) {
+	_ = s.sgsVLRLifecycle(vlrName)
 	s.log.Info("sgs: VLR association up", zap.String("vlr_name", vlrName))
 }

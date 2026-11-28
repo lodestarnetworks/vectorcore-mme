@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s6a
 
 import (
@@ -126,7 +128,15 @@ func (h *Handlers) handlePLR(c diam.Conn, m *diam.Message) {
 	ecgi[5] = byte(ue.ECGIECI >> 8)
 	ecgi[6] = byte(ue.ECGIECI)
 	lppSupport := ue.LPPSupported()
+	lcsNotificationSupport := ue.LCSNotificationSupported()
+	mmeUEID := ue.MMEUES1APID
 	ue.Unlock()
+	h.log.Info("slg: PLR UE capabilities",
+		zap.String("session_id", req.SessionID),
+		zap.Uint32("mme_ue_id", mmeUEID),
+		zap.Bool("lpp_supported", lppSupport),
+		zap.Bool("lcs_notification_supported", lcsNotificationSupport),
+	)
 
 	// RequestPosition is a round trip to SLs that can run for seconds
 	// (up to TransactionTimeout). go-diameter dispatches each connection's

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -129,6 +131,20 @@ type lcsNotifyResult struct {
 // so the caller can apply TS 23.271 step 5's differing no-response
 // semantics for the two privacy-check values.
 func (s *Server) SendLocationNotification(mme uint32, notificationType lcsnotify.NotificationType, wait bool, timeout time.Duration) (granted bool, err error) {
+	ue, ok := s.ueManager.GetByMMEID(mme)
+	if !ok {
+		return false, fmt.Errorf("s1ap: LCS notification UE not found")
+	}
+	ue.Lock()
+	supported := ue.LCSNotificationSupported()
+	ue.Unlock()
+	if !supported {
+		// TS 24.171 §4.2.1 gives LCS notification and LPP separate UE
+		// capability bits. Sending container type 2 merely because the UE
+		// supports LPP (container type 1) can make the UE reject the NAS
+		// message with cause 96 before the valid LPP exchange that follows.
+		return false, fmt.Errorf("s1ap: UE does not support LCS notification")
+	}
 	payload, err := lcsnotify.EncodeRegister(notificationType)
 	if err != nil {
 		return false, err
@@ -264,15 +280,17 @@ func (s *Server) SendDownlinkLPPa(mme uint32, routing uint8, payload []byte) err
 	if len(payload) == 0 {
 		return fmt.Errorf("s1ap: empty LPPa PDU")
 	}
-	ue, ok := s.ueManager.GetByMMEID(mme)
+	ue, bindingGeneration, release, ok := s.beginAsyncUEOperation(mme, "downlink-lppa", nil)
 	if !ok {
-		return fmt.Errorf("s1ap: positioning UE not found")
+		return fmt.Errorf("s1ap: positioning UE has no live operation owner")
 	}
+	defer release()
 	ue.Lock()
-	remote, enb := ue.ENBGlobalID, ue.ENBS1APID
+	remote, epoch, enb := ue.ENBGlobalID, ue.S1AssociationEpoch, ue.ENBS1APID
 	imsi := ue.IMSI
+	active := hasActiveS1BindingLocked(ue) && ue.S1BindingGeneration == bindingGeneration
 	ue.Unlock()
-	if remote == "" {
+	if !active {
 		s.lppPendingMu.Lock()
 		q := s.lppaPending[mme]
 		if len(q) >= 4 {
@@ -296,7 +314,7 @@ func (s *Server) SendDownlinkLPPa(mme uint32, routing uint8, payload []byte) err
 	}
 	list := []pdu.ProtocolIE{{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(mme)}, {ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(enb)}, {ID: pdu.IERoutingID, Criticality: aper.CriticalityReject, Value: []byte{routing}}, {ID: pdu.IELPPaPDU, Criticality: aper.CriticalityReject, Value: append([]byte(nil), payload...)}}
 	s.log.Info("positioning.lppa.sent", zap.Uint32("mme_ue_id", mme), zap.String("remote", remote), zap.Uint32("enb_ue_id", enb), zap.Uint8("routing_id", routing), zap.Int("payload_len", len(payload)), zap.String("lppa_apdu_hex", hex.EncodeToString(payload)))
-	return s.sendToAddr(remote, pdu.BuildInitiatingMessage(pdu.ProcDownlinkUEAssociatedLPPaTransport, aper.CriticalityIgnore, list))
+	return s.sendToAssociationConfirmed(remote, epoch, pdu.BuildInitiatingMessage(pdu.ProcDownlinkUEAssociatedLPPaTransport, aper.CriticalityIgnore, list), s1ReplacementSCTPWriteTimeout)
 }
 
 // ResumePendingLPPa is ResumePendingLPP's counterpart for the LPPa/S1AP
@@ -309,16 +327,22 @@ func (s *Server) ResumePendingLPPa(ue *uecontext.Context) {
 	}
 	ue.Lock()
 	mme := ue.MMEUES1APID
-	remote, enb := ue.ENBGlobalID, ue.ENBS1APID
 	ue.Unlock()
-	if remote == "" {
-		return
-	}
 	for {
+		owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mme, "resume-downlink-lppa", func(candidate *uecontext.Context) bool {
+			return candidate == ue && hasActiveS1BindingLocked(candidate)
+		})
+		if !ok {
+			return
+		}
+		owner.Lock()
+		remote, epoch, enb := owner.ENBGlobalID, owner.S1AssociationEpoch, owner.ENBS1APID
+		owner.Unlock()
 		s.lppPendingMu.Lock()
 		q := s.lppaPending[mme]
 		if len(q) == 0 {
 			s.lppPendingMu.Unlock()
+			release()
 			return
 		}
 		b := q[0]
@@ -327,8 +351,17 @@ func (s *Server) ResumePendingLPPa(ue *uecontext.Context) {
 		// Keep the queue mutex through the send, symmetric with
 		// ResumePendingLPP: ClearPendingLPPa linearizes terminal cleanup
 		// with delivery this way too.
-		if err := s.sendToAddr(remote, pdu.BuildInitiatingMessage(pdu.ProcDownlinkUEAssociatedLPPaTransport, aper.CriticalityIgnore, list)); err != nil {
+		if err := s.sendToAssociationConfirmed(remote, epoch, pdu.BuildInitiatingMessage(pdu.ProcDownlinkUEAssociatedLPPaTransport, aper.CriticalityIgnore, list), s1ReplacementSCTPWriteTimeout); err != nil {
 			s.lppPendingMu.Unlock()
+			release()
+			return
+		}
+		owner.Lock()
+		stillCurrent := owner.S1BindingGeneration == bindingGeneration && owner.ENBGlobalID == remote && owner.S1AssociationEpoch == epoch && owner.ENBS1APID == enb
+		owner.Unlock()
+		if !stillCurrent {
+			s.lppPendingMu.Unlock()
+			release()
 			return
 		}
 		s.lppaPending[mme] = q[1:]
@@ -337,6 +370,7 @@ func (s *Server) ResumePendingLPPa(ue *uecontext.Context) {
 		}
 		s.log.Info("positioning.lppa.delivered", zap.Uint32("mme_ue_id", mme), zap.Int("payload_len", len(b.payload)), zap.Int("pending_queue_depth", len(q)-1))
 		s.lppPendingMu.Unlock()
+		release()
 	}
 }
 
@@ -352,7 +386,11 @@ func (s *Server) ClearPendingLPPa(mme uint32) {
 	}
 	s.lppPendingMu.Unlock()
 }
-func (s *Server) handleUplinkLPPa(remote string, list []pdu.ProtocolIE) {
+func (s *Server) handleUplinkLPPa(remote string, list []pdu.ProtocolIE, associationEpochs ...uint64) {
+	associationEpoch := s.currentAssociationEpoch(remote)
+	if len(associationEpochs) != 0 {
+		associationEpoch = associationEpochs[0]
+	}
 	var mme, enb uint32
 	var route uint8
 	var payload []byte
@@ -395,7 +433,7 @@ func (s *Server) handleUplinkLPPa(remote string, list []pdu.ProtocolIE) {
 		return
 	}
 	ue.Lock()
-	valid := ue.ENBGlobalID == remote && ue.ENBS1APID == enb
+	valid := ue.ENBGlobalID == remote && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enb
 	ue.Unlock()
 	if !valid {
 		return

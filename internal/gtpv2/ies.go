@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import (
@@ -134,26 +136,116 @@ func EncodePAA(ip net.IP) IE {
 	return IE{Type: IETypePAA, Instance: 0, Value: val}
 }
 
+// PDNAddressAllocation is the complete PAA value from TS 29.274 §8.14.
+// UEIPv6 contains the full address, including the interface identifier used by
+// NAS; it must not be replaced with a masked network prefix.
+type PDNAddressAllocation struct {
+	PDNType          uint8
+	UEIPv4           net.IP
+	UEIPv6           net.IP
+	IPv6PrefixLength uint8
+}
+
+// EncodePAAAddress encodes an explicitly selected IPv4, IPv6 or IPv4v6 PAA.
+// The IPv6 prefix length and 16-byte address precede IPv4 for a dual-stack PAA.
+func EncodePAAAddress(address PDNAddressAllocation) (IE, error) {
+	val := []byte{address.PDNType}
+	switch address.PDNType {
+	case PDNTypeIPv4, PDNTypeIPv6, PDNTypeIPv4v6:
+	default:
+		return IE{}, fmt.Errorf("gtpv2: unsupported PDN type %d in PAA", address.PDNType)
+	}
+	if address.PDNType == PDNTypeIPv6 || address.PDNType == PDNTypeIPv4v6 {
+		if address.IPv6PrefixLength > 128 {
+			return IE{}, fmt.Errorf("gtpv2: invalid PAA IPv6 prefix length %d", address.IPv6PrefixLength)
+		}
+		v6 := address.UEIPv6.To16()
+		if v6 == nil || address.UEIPv6.To4() != nil {
+			return IE{}, fmt.Errorf("gtpv2: PAA requires an IPv6 address")
+		}
+		val = append(val, address.IPv6PrefixLength)
+		val = append(val, v6...)
+	}
+	if address.PDNType == PDNTypeIPv4 || address.PDNType == PDNTypeIPv4v6 {
+		v4 := address.UEIPv4.To4()
+		if v4 == nil {
+			return IE{}, fmt.Errorf("gtpv2: PAA requires an IPv4 address")
+		}
+		val = append(val, v4...)
+	}
+	return IE{Type: IETypePAA, Instance: 0, Value: val}, nil
+}
+
+// encodeRequestedPAA requests dynamic allocation in the selected family. A
+// zero prefix length and all-zero address request an IPv6 prefix from the PGW.
+func encodeRequestedPAA(pdnType uint8) IE {
+	address := PDNAddressAllocation{PDNType: pdnType, UEIPv4: net.IPv4zero, UEIPv6: net.IPv6zero}
+	ie, err := EncodePAAAddress(address)
+	if err != nil {
+		// Retain the requested type for the peer to reject an unsupported value;
+		// never silently turn an unsupported request into an IPv4 allocation.
+		return IE{Type: IETypePAA, Instance: 0, Value: []byte{pdnType & 0x07}}
+	}
+	return ie
+}
+
 // EncodeAPNRestriction encodes the APN Restriction IE (TS 29.274 §8.57).
 func EncodeAPNRestriction(restriction uint8) IE {
 	return IE{Type: IETypeAPNRestriction, Instance: 0, Value: []byte{restriction}}
 }
 
-// DecodePAA extracts the IPv4 address from a PAA IE.
-func DecodePAA(ie *IE) (net.IP, error) {
+// DecodePAAAddress decodes all address families without discarding the IPv6
+// prefix or interface identifier. Invalid lengths are errors, including extra
+// bytes that could otherwise conceal a mismatched PDN type.
+func DecodePAAAddress(ie *IE) (*PDNAddressAllocation, error) {
 	if ie == nil || len(ie.Value) < 1 {
 		return nil, fmt.Errorf("gtpv2: nil or empty PAA IE")
 	}
 	pdnType := ie.Value[0] & 0x07
+	address := &PDNAddressAllocation{PDNType: pdnType}
+	expectedLength := 0
 	switch pdnType {
 	case PDNTypeIPv4:
-		if len(ie.Value) < 5 {
-			return nil, fmt.Errorf("gtpv2: PAA IPv4 too short (%d bytes)", len(ie.Value))
-		}
-		return net.IP(ie.Value[1:5]).To4(), nil
+		expectedLength = 5
+	case PDNTypeIPv6:
+		expectedLength = 18
+	case PDNTypeIPv4v6:
+		expectedLength = 22
 	default:
 		return nil, fmt.Errorf("gtpv2: unsupported PDN type %d in PAA", pdnType)
 	}
+	if len(ie.Value) != expectedLength {
+		return nil, fmt.Errorf("gtpv2: PAA PDN type %d length %d, expected %d", pdnType, len(ie.Value), expectedLength)
+	}
+	offset := 1
+	if pdnType == PDNTypeIPv6 || pdnType == PDNTypeIPv4v6 {
+		address.IPv6PrefixLength = ie.Value[offset]
+		if address.IPv6PrefixLength > 128 {
+			return nil, fmt.Errorf("gtpv2: invalid PAA IPv6 prefix length %d", address.IPv6PrefixLength)
+		}
+		address.UEIPv6 = append(net.IP(nil), ie.Value[offset+1:offset+17]...)
+		if address.UEIPv6.To4() != nil {
+			return nil, fmt.Errorf("gtpv2: IPv4-mapped address in IPv6 PAA")
+		}
+		offset += 17
+	}
+	if pdnType == PDNTypeIPv4 || pdnType == PDNTypeIPv4v6 {
+		address.UEIPv4 = append(net.IP(nil), ie.Value[offset:offset+4]...)
+	}
+	return address, nil
+}
+
+// DecodePAA preserves the existing IPv4-only interface. New callers handling
+// IPv6 or IPv4v6 must use DecodePAAAddress to retain both families.
+func DecodePAA(ie *IE) (net.IP, error) {
+	address, err := DecodePAAAddress(ie)
+	if err != nil {
+		return nil, err
+	}
+	if address.PDNType != PDNTypeIPv4 {
+		return nil, fmt.Errorf("gtpv2: unsupported PDN type %d in IPv4 PAA decoder", address.PDNType)
+	}
+	return address.UEIPv4, nil
 }
 
 // EncodeAMBR encodes the Aggregate Maximum Bit Rate IE (TS 29.274 §8.7).
@@ -178,12 +270,8 @@ func DecodeEBI(ie *IE) (uint8, error) {
 }
 
 // EncodeBearerQoS encodes the Bearer QoS IE (TS 29.274 §8.15).
-// pci=0 (may be pre-empted), pl=8 (priority), pvi=1 (pre-emptable), qci=9.
+// Each pre-emption flag is encoded as zero when enabled (TS 29.274 §8.15).
 // MBR and GBR are all zero (non-GBR bearer).
-//
-// pci and pvi are true when pre-emption capability/vulnerability is enabled.
-// On the wire a set PCI/PVI bit means "disabled" (TS 29.274 §8.15, values of
-// the TS 29.212 Pre-emption-Capability/-Vulnerability AVPs: 0 = enabled).
 func EncodeBearerQoS(qci, pl uint8, pci, pvi bool) IE {
 	val := make([]byte, 22)
 	// byte 0: PCI[6], PL[5:2], PVI[0]
@@ -293,25 +381,17 @@ func EncodeCause(cause uint8) IE {
 	return IE{Type: IETypeCause, Instance: 0, Value: []byte{cause, 0}}
 }
 
-// RAN/NAS Cause protocol types (TS 29.274 Table 8.103-0).
-const (
-	RANNASProtocolS1AP uint8 = 1
-	RANNASProtocolEMM  uint8 = 2
-	RANNASProtocolESM  uint8 = 3
-)
-
-// RANNASCause is the RAN/NAS Cause IE (TS 29.274 §8.103): the S1AP cause
-// (Type = S1AP cause group) or the NAS EMM/ESM cause (Type ignored) behind a
-// bearer failure.
-type RANNASCause struct {
-	Protocol uint8
-	Type     uint8
-	Value    uint8
+// EncodePTI encodes the one-octet Procedure Transaction ID IE.
+func EncodePTI(pti uint8) IE {
+	return IE{Type: IETypePTI, Instance: 0, Value: []byte{pti}}
 }
 
-// EncodeRANNASCause encodes a one-octet-value RAN/NAS Cause IE.
-func EncodeRANNASCause(c RANNASCause) IE {
-	return IE{Type: IETypeRANNASCause, Instance: 0, Value: []byte{c.Protocol<<4 | c.Type&0x0f, c.Value}}
+// DecodePTI extracts the one-octet Procedure Transaction ID IE.
+func DecodePTI(ie *IE) (uint8, error) {
+	if ie == nil || len(ie.Value) != 1 {
+		return 0, fmt.Errorf("gtpv2: nil or invalid-length PTI IE")
+	}
+	return ie.Value[0], nil
 }
 
 // EncodeRecovery encodes the Recovery IE restart counter.
@@ -400,12 +480,15 @@ type MMContextParams struct {
 
 // PDNParams holds the default bearer state transferred over S10.
 type PDNParams struct {
-	EBI        uint8
-	SGWC_FTEID FTEID // S11 SGW C-plane
-	SGWU_FTEID FTEID // S1-U SGW U-plane
-	ENBU_FTEID FTEID // S1-U eNB U-plane
-	UEIPv4     net.IP
-	APN        string
+	EBI              uint8
+	SGWC_FTEID       FTEID // S11 SGW C-plane
+	SGWU_FTEID       FTEID // S1-U SGW U-plane
+	ENBU_FTEID       FTEID // S1-U eNB U-plane
+	UEIPv4           net.IP
+	UEIPv6           net.IP
+	IPv6PrefixLength uint8
+	PDNType          uint8
+	APN              string
 }
 
 // EncodeMMContext encodes an MM Context IE (type 107) using VectorCore's LTE-only blob:
@@ -478,12 +561,31 @@ func DecodeMMContext(ie *IE) (*MMContextParams, error) {
 // EncodePDNConnection encodes a PDN Connection grouped IE (type 109) containing
 // EBI, SGW C-plane F-TEID, SGW U-plane F-TEID, eNB U-plane F-TEID, PAA, APN.
 func EncodePDNConnection(p PDNParams) IE {
+	// Older callers predate PDNType and always transfer IPv4. Preserve their
+	// exact encoding while requiring explicit family data from new callers.
+	paa := EncodePAA(p.UEIPv4)
+	if p.PDNType != 0 || len(p.UEIPv6) > 0 {
+		pdnType := p.PDNType
+		if pdnType == 0 {
+			pdnType = PDNTypeIPv6
+			if p.UEIPv4.To4() != nil {
+				pdnType = PDNTypeIPv4v6
+			}
+		}
+		var err error
+		paa, err = EncodePAAAddress(PDNAddressAllocation{PDNType: pdnType, UEIPv4: p.UEIPv4, UEIPv6: p.UEIPv6, IPv6PrefixLength: p.IPv6PrefixLength})
+		if err != nil {
+			// This legacy encoder cannot return an error. An empty PAA forces
+			// decoding to fail instead of silently transferring IPv4-only state.
+			paa = IE{Type: IETypePAA, Instance: 0}
+		}
+	}
 	children := []IE{
 		EncodeEBI(p.EBI, 0),
 		EncodeFTEID(IFTypeS11S4SGW, p.SGWC_FTEID.TEID, p.SGWC_FTEID.IP, 0),
 		EncodeFTEID(IFTypeS1USGW, p.SGWU_FTEID.TEID, p.SGWU_FTEID.IP, 1),
 		EncodeFTEID(IFTypeS1UENB, p.ENBU_FTEID.TEID, p.ENBU_FTEID.IP, 2),
-		EncodePAA(p.UEIPv4),
+		paa,
 		EncodeAPN(p.APN),
 	}
 	return EncodeGrouped(IETypePDNConnection, 0, children)
@@ -517,11 +619,14 @@ func DecodePDNConnection(ie *IE) (*PDNParams, error) {
 			p.ENBU_FTEID = *f
 		}
 	}
-	if paaIE := FindIE(children, IETypePAA, 0); paaIE != nil {
-		if ip, e := DecodePAA(paaIE); e == nil {
-			p.UEIPv4 = ip
-		}
+	address, err := DecodePAAAddress(FindIE(children, IETypePAA, 0))
+	if err != nil {
+		return nil, fmt.Errorf("gtpv2: PDNConnection PAA decode: %w", err)
 	}
+	p.PDNType = address.PDNType
+	p.UEIPv4 = address.UEIPv4
+	p.UEIPv6 = address.UEIPv6
+	p.IPv6PrefixLength = address.IPv6PrefixLength
 	if apnIE := FindIE(children, IETypeAPN, 0); apnIE != nil {
 		p.APN = decodeDNSLabels(apnIE.Value)
 	}

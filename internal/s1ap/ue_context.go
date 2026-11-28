@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -25,17 +27,21 @@ const (
 )
 
 type s1ReleaseRABRAction struct {
-	ENBAddr    string
-	ENBUEID    uint32
-	CauseGroup ies.CauseGroup
-	Cause      uint8
-	LogFields  []zap.Field
+	ENBAddr          string
+	AssociationEpoch uint64
+	ENBUEID          uint32
+	CauseGroup       ies.CauseGroup
+	Cause            uint8
+	LogFields        []zap.Field
 }
 
 // handleUEContextReleaseRequest handles an eNB-initiated UE Context Release Request.
 func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 	var mmeUEID uint32
 	var enbUEID uint32
+	var mmePresent bool
+	var enbPresent bool
 	causeGroup := ies.CauseGroupNAS
 	causeValue := ies.CauseNASNormalRelease
 	causePresent := false
@@ -52,6 +58,7 @@ func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ie
 				return
 			}
 			mmeUEID = id
+			mmePresent = true
 		case pdu.IEENBS1APID:
 			id, err := ies.DecodeENBUEApID(ie.Value)
 			if err != nil {
@@ -63,6 +70,7 @@ func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ie
 				return
 			}
 			enbUEID = id
+			enbPresent = true
 		case pdu.IECause:
 			if group, value, err := ies.DecodeCause(ie.Value); err == nil {
 				causeGroup = group
@@ -82,32 +90,60 @@ func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ie
 		zap.Uint8("cause", causeValue),
 		zap.String("cause_name", ies.CauseName(causeGroup, causeValue)))
 
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, mmeUEID, enbUEID)
+	// The old eNB may initiate release while an authenticated InitialUE is
+	// waiting behind the replacement barrier. Record the exact request, but do
+	// not answer it until every pre-release RABR is accepted.
+	oldTuple := s1AccessTuple{Remote: remoteAddr, AssociationEpoch: associationEpoch, MMEID: mmeUEID, ENBID: enbUEID, HasMMEID: mmePresent, HasENBID: enbPresent}
+	if s.joinS1ReplacementOldReleaseRequest(oldTuple, causeGroup, causeValue) {
+		s.log.Info("s1ap: old-binding Release Request joined S1 replacement barrier",
+			zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", enbUEID))
+		return
+	}
+
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, mmeUEID, enbUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 	s.logPostICSDebugWindow(ue, "ue_context_release_request",
 		zap.String("remote", remoteAddr),
 		zap.String("release_cause_name", ies.CauseName(causeGroup, causeValue)))
 
 	if ue != nil {
 		ue.Lock()
-		mmeUEID = ue.MMEUES1APID
-		enbUEID = ue.ENBS1APID
+		// The request may legally identify the logical connection by eNB ID
+		// alone. Resolve only the missing MME ID from the exact current owner;
+		// never replace the decoded eNB ID with the Context's cleared zero.
+		if !mmePresent {
+			mmeUEID = ue.MMEUES1APID
+		}
+		// Release Request is UE-associated and must name the exact current
+		// binding. An idle/unbound UE found by MME ID is not a match: copying its
+		// stored zero eNB ID over the validated wire ID produced the live
+		// {MME,0} Release Command storm after a late old request.
+		if ue.ENBGlobalID == "" || ue.ENBGlobalID != remoteAddr ||
+			ue.S1AssociationEpoch != associationEpoch || ue.MMEUES1APID != mmeUEID || ue.ENBS1APID != enbUEID {
+			ue.Unlock()
+			s.sendErrorIndication(remoteAddr, p, mmeUEID, enbUEID,
+				ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownPairUES1APID)
+			return
+		}
 		emmState := ue.EMMState
 		currentENB := ue.ENBGlobalID
 		imsi := ue.IMSI
 		preserveEPS := emmState == emm.StateRegistered ||
 			emmState == emm.StateTrackingAreaUpdating ||
 			emmState == emm.StateServiceRequestInitiated
-		if preserveEPS && (currentENB == "" || currentENB == remoteAddr) {
+		if preserveEPS && currentENB == remoteAddr &&
+			(associationEpoch == 0 || ue.S1AssociationEpoch == associationEpoch) && ue.ENBS1APID == enbUEID {
 			if emmState != emm.StateTrackingAreaUpdating {
-				ue.StopAllTimers()
+				s.stopS1AccessTimersLocked(ue)
 			}
 			ue.LastReleaseCause = ies.CauseName(causeGroup, causeValue)
 			ue.S1ReleasePending = true
 			ue.S1ReleaseENBID = enbUEID
 			ue.S1ReleaseENBAddr = remoteAddr
+			ue.S1ReleaseAssociationEpoch = associationEpoch
 			ue.S1ReleaseGeneration = ue.S1BindingGeneration
 			ue.S1ReleaseCauseGroup = uint8(causeGroup)
 			ue.S1ReleaseCauseValue = causeValue
@@ -129,16 +165,34 @@ func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ie
 				return
 			}
 		} else {
+			// Even an allocation-only InitialUE carrier is no longer usable
+			// once its release has been requested. A queued inactive TAU must
+			// not publish this tuple between Release Command and completion.
+			ue.S1ReleasePending = true
+			ue.S1ReleaseENBID = enbUEID
+			ue.S1ReleaseENBAddr = remoteAddr
+			ue.S1ReleaseAssociationEpoch = associationEpoch
+			ue.S1ReleaseGeneration = ue.S1BindingGeneration
+			ue.S1ReleaseCauseGroup = uint8(causeGroup)
+			ue.S1ReleaseCauseValue = causeValue
+			ue.S1BindingState = uecontext.S1BindingReleasePending
 			ue.Unlock()
 		}
 	}
-	s.sendUEContextReleaseCommandCause(remoteAddr, mmeUEID, enbUEID, causeGroup, causeValue)
+	if err := s.sendUEContextReleaseCommandCauseOnAssociation(remoteAddr, associationEpoch, mmeUEID, enbUEID, causeGroup, causeValue); err != nil {
+		s.log.Warn("s1ap: exact UE Context Release Request response failed",
+			zap.String("remote", remoteAddr), zap.Uint64("association_epoch", associationEpoch),
+			zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", enbUEID), zap.Error(err))
+	}
 }
 
 // handleUEContextReleaseComplete handles an eNB confirmation of context release.
 func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 	var mmeUEID uint32
 	var enbUEID uint32
+	var mmePresent bool
+	var enbPresent bool
 
 	for _, ie := range ieList {
 		switch ie.ID {
@@ -152,6 +206,7 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 				return
 			}
 			mmeUEID = id
+			mmePresent = true
 		case pdu.IEENBS1APID:
 			id, err := ies.DecodeENBUEApID(ie.Value)
 			if err != nil {
@@ -163,6 +218,7 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 				return
 			}
 			enbUEID = id
+			enbPresent = true
 		}
 	}
 
@@ -171,14 +227,31 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		zap.Uint32("mme_ue_id", mmeUEID),
 		zap.Uint32("enb_ue_id", enbUEID))
 	log.Info("s1ap: UE Context Release Complete")
-	// A replacement TAU can leave one obsolete logical S1 connection pending
-	// release. Retire only that record; do not enter normal ECM/RABR release.
-	if ue, ok := s.ueManager.GetByMMEID(mmeUEID); ok {
-		ue.Lock()
-		obsolete := ue.TakeObsoleteS1Release(func(rel *uecontext.ObsoleteS1BindingRelease) bool {
-			return rel.ENBAddr == remoteAddr && rel.ENBS1APID == enbUEID
-		})
-		ue.Unlock()
+	if s.noteS1ReplacementIncomingTerminal(s1AccessTuple{
+		Remote: remoteAddr, AssociationEpoch: associationEpoch, MMEID: mmeUEID, ENBID: enbUEID,
+		HasMMEID: mmePresent, HasENBID: enbPresent,
+	}, "temporary-release-complete") {
+		return
+	}
+	if s.noteS1ReplacementOldTerminal(s1AccessTuple{
+		Remote: remoteAddr, AssociationEpoch: associationEpoch, MMEID: mmeUEID, ENBID: enbUEID,
+		HasMMEID: mmePresent, HasENBID: enbPresent,
+	}, "release-complete", false) {
+		return
+	}
+	// Cleanup expiry/terminal removal and live obsolete owners share one atomic
+	// tuple decision. Retire only that logical connection; never enter normal
+	// ECM/RABR release or emit Unknown-Pair for a concurrently tombstoned owner.
+	if mmePresent && enbPresent {
+		if s.beforeObsoleteReleaseCompleteClassification != nil {
+			s.beforeObsoleteReleaseCompleteClassification(remoteAddr, associationEpoch, mmeUEID, enbUEID)
+		}
+		obsolete, tombstoned := s.classifyObsoleteS1ReleaseComplete(remoteAddr, associationEpoch, mmeUEID, enbUEID)
+		if tombstoned {
+			log.Info("s1ap: tombstoned logical S1 binding Release Complete consumed",
+				zap.String("action", "released-binding-tombstone-match"))
+			return
+		}
 		if obsolete != nil {
 			log.Info("s1ap: obsolete replacement binding Release Complete",
 				zap.Uint64("old_binding_generation", obsolete.BindingGeneration), zap.String("action", "old-binding-release-complete"))
@@ -186,10 +259,19 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		}
 	}
 
-	ue, ok := s.findUEForReleaseComplete(remoteAddr, p, mmeUEID, enbUEID)
+	ue, releaseOperation, ok := s.beginReleaseCompleteOperation(remoteAddr, p, mmeUEID, mmePresent, enbUEID, enbPresent)
 	if !ok {
 		return
 	}
+	reconsiderDeferredDDN := false
+	defer func() {
+		releaseOperation()
+		if reconsiderDeferredDDN {
+			// Paging admission cannot cross the Release Complete operation.
+			// Revalidate the exact accepted wake after this operation retires.
+			s.startOwnedDDNWakeAfterAcceptedAck(ue, "s1-release-deferred-ddn")
+		}
+	}()
 	s.logPostICSDebugWindow(ue, "ue_context_release_complete",
 		zap.String("remote", remoteAddr))
 
@@ -197,7 +279,7 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 	emmState := ue.EMMState
 	imsi := ue.IMSI
 	if emmState != emm.StateTrackingAreaUpdating {
-		ue.StopAllTimers()
+		s.stopS1AccessTimersLocked(ue)
 	}
 
 	switch emmState {
@@ -210,6 +292,7 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 			ue.S1ReleasePending = false
 			ue.S1ReleaseENBID = 0
 			ue.S1ReleaseENBAddr = ""
+			ue.S1ReleaseAssociationEpoch = 0
 			ue.S1ReleaseGeneration = 0
 			ue.S1ReleaseCauseGroup = 0
 			ue.S1ReleaseCauseValue = 0
@@ -224,14 +307,17 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		}
 		if ue.S1ReleasePending &&
 			ue.S1ReleaseENBAddr == remoteAddr &&
-			(enbUEID == 0 || ue.S1ReleaseENBID == 0 || enbUEID == ue.S1ReleaseENBID) {
+			ue.S1ReleaseAssociationEpoch == associationEpoch &&
+			(!enbPresent || ue.S1ReleaseENBID == enbUEID) {
 			ue.S1ReleasePending = false
 			ue.S1ReleaseENBID = 0
 			ue.S1ReleaseENBAddr = ""
+			ue.S1ReleaseAssociationEpoch = 0
 			ue.S1ReleaseGeneration = 0
 			ue.S1ReleaseCauseGroup = 0
 			ue.S1ReleaseCauseValue = 0
-			if ue.ENBGlobalID != "" && (ue.ENBGlobalID != remoteAddr || (enbUEID != 0 && ue.ENBS1APID != enbUEID)) {
+			if ue.ENBGlobalID != "" && (ue.ENBGlobalID != remoteAddr || ue.S1AssociationEpoch != associationEpoch ||
+				(enbPresent && ue.ENBS1APID != enbUEID)) {
 				currentENB := ue.ENBGlobalID
 				currentENBUEID := ue.ENBS1APID
 				currentGeneration := ue.S1BindingGeneration
@@ -247,7 +333,7 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		// a stale release from the old source after a successful S1 handover. The UE is
 		// already connected to the target — clobbering ENBGlobalID here would break DL NAS
 		// and make PageUE think the UE is idle while it's actually connected to the target.
-		if ue.ENBGlobalID != "" && ue.ENBGlobalID != remoteAddr {
+		if ue.ENBGlobalID != "" && (ue.ENBGlobalID != remoteAddr || ue.S1AssociationEpoch != associationEpoch) {
 			currentENB := ue.ENBGlobalID
 			currentGeneration := ue.S1BindingGeneration
 			ue.Unlock()
@@ -257,21 +343,46 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 				zap.String("release_from", remoteAddr))
 			return
 		}
+		// Retire only the completed RABR owner of this exact acknowledged
+		// binding. Its timer is stopped and all sessions are terminal. Every
+		// response/timeout also checks the immutable transaction ID, so a
+		// runnable old callback cannot acquire a subsequent release cycle.
+		if tx := ue.S1ReleaseRABR; tx != nil && tx.CommandSent &&
+			tx.BindingGeneration == ue.S1BindingGeneration && tx.ENBAddr == remoteAddr &&
+			tx.AssociationEpoch == associationEpoch && tx.ENBUEID == enbUEID {
+			ue.StopTimer(s1ReleaseRABRTimerName)
+			ue.S1ReleaseRABR = nil
+		}
+		// A terminal release also ends a pending resume for this exact binding.
+		// Otherwise the cleared S1 tuple keeps WaitingICSRespSR and every later
+		// authenticated Service Request is rejected behind a nonexistent owner.
+		if isServiceRequestResumeStep(ue.AttachStep) {
+			ue.AttachStep = uecontext.AttachStepNone
+			ue.SetEMMState(emm.StateRegistered)
+		}
 		// UE released S1 without detaching — keep context as ECM-IDLE so it can be paged.
-		bearerStatus, activeBearers, skippedBearers := tauMMEBearerContextStatusSnapshotLocked(ue)
 		ue.SetECMState(emm.ECMIdle)
+		bindingGeneration := ue.S1BindingGeneration
 		releaseCause := ue.LastReleaseCause
 		ue.ENBS1APID = 0
 		ue.ENBGlobalID = "" // must be cleared: handleDisconnect matches on this field
+		ue.S1AssociationEpoch = 0
 		ue.ENBU_TEID = 0
 		ue.ENBU_IP = nil
 		ue.S1ReleasePending = false
 		ue.S1ReleaseENBID = 0
 		ue.S1ReleaseENBAddr = ""
+		ue.S1ReleaseAssociationEpoch = 0
 		ue.S1ReleaseGeneration = 0
 		ue.S1ReleaseCauseGroup = 0
 		ue.S1ReleaseCauseValue = 0
 		ue.S1BindingState = uecontext.S1BindingReleased
+		reconsiderDeferredDDN = ue.DDNPaging != nil && ue.DDNPaging.WakeDeferred
+		ue.Unlock()
+
+		s.settleIdleDeleteBearersAfterS1Release(ue, bindingGeneration)
+		ue.Lock()
+		bearerStatus, activeBearers, skippedBearers := tauMMEBearerContextStatusSnapshotLocked(ue)
 		ue.Unlock()
 
 		log.Info("s1ap: UE going ECM-IDLE (registered)",
@@ -291,46 +402,260 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		return
 
 	case emm.StateDeregisteredInitiated:
-		ue.DetachS1ReleasePending = false
 		ue.Unlock()
-		s.sendDeleteSession(ue)
+		s.removeUEContext(ue)
+		metrics.AttachedUEs.Dec()
 		metrics.S1APMessagesTotal.WithLabelValues("UEContextRelease", "inbound", "detach").Inc()
-		s.cleanupDetachedUE(mmeUEID, "ue-context-release-complete")
 
 	default:
 		ue.Unlock()
-		s.sendDeleteSession(ue)
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		metrics.S1APMessagesTotal.WithLabelValues("UEContextRelease", "inbound", "complete").Inc()
 	}
 
 	_ = mmeUEID
 }
 
-// scheduleObsoleteS1BindingCleanup bounds replacement cleanup without
-// mutating the authoritative binding if the eNB never returns Release Complete.
-func (s *Server) scheduleObsoleteS1BindingCleanup(ue *uecontext.Context, generation uint64) {
-	mmeUEID := ue.MMEUES1APID
-	time.AfterFunc(30*time.Second, func() {
-		current, ok := s.ueManager.GetByMMEID(mmeUEID)
-		if !ok {
-			return
-		}
-		current.Lock()
-		old := current.TakeObsoleteS1Release(func(rel *uecontext.ObsoleteS1BindingRelease) bool {
-			return rel.BindingGeneration == generation
-		})
-		current.Unlock()
-		if old == nil {
-			return
-		}
-		s.log.Info("s1ap: obsolete replacement binding release timeout",
-			zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", old.ENBS1APID),
-			zap.Uint64("binding_generation", generation), zap.String("action", "old-binding-release-timeout"))
-	})
+// addObsoleteS1ReleaseLocked publishes the immutable correlation record and
+// its bounded cleanup owner in one tuple-barrier critical section. Callers
+// must hold s1TupleMutationMu and ue.Lock(), in that order.
+func (s *Server) addObsoleteS1ReleaseLocked(ue *uecontext.Context, rel *uecontext.ObsoleteS1BindingRelease) {
+	if ue == nil || rel == nil {
+		return
+	}
+	if rel.Deadline.IsZero() {
+		rel.Deadline = time.Now().Add(30 * time.Second)
+	}
+	ue.AddObsoleteS1Release(rel)
+	s.bumpS1TupleInvariantGenerationLocked()
+	s.armObsoleteS1CleanupLocked(ue, rel)
 }
 
-func (s *Server) findUEForReleaseComplete(remoteAddr string, p *pdu.PDU, mmeUEID, enbUEID uint32) (*uecontext.Context, bool) {
+// scheduleObsoleteS1BindingCleanup is idempotent. Production publishers arm
+// the owner atomically via addObsoleteS1ReleaseLocked; this entry point also
+// supports restored contexts and focused tests which predate that helper.
+func (s *Server) scheduleObsoleteS1BindingCleanup(ue *uecontext.Context, generation uint64) {
+	if ue == nil {
+		return
+	}
+	s.s1TupleMutationMu.Lock()
+	ue.Lock()
+	rel := ue.FindObsoleteS1Release(func(candidate *uecontext.ObsoleteS1BindingRelease) bool {
+		return candidate != nil && candidate.BindingGeneration == generation
+	})
+	if rel != nil {
+		s.armObsoleteS1CleanupLocked(ue, rel)
+	}
+	ue.Unlock()
+	s.s1TupleMutationMu.Unlock()
+}
+
+// armObsoleteS1CleanupLocked installs exactly one timer for an immutable
+// Context-pointer/generation owner. Callers hold tuple -> UE. There is no
+// retry loop: expiry performs only local correlation retirement, so unrelated
+// Reset/replacement/DDN/InitialUE gates cannot strand the owner.
+func (s *Server) armObsoleteS1CleanupLocked(ue *uecontext.Context, rel *uecontext.ObsoleteS1BindingRelease) {
+	key := obsoleteS1CleanupKey{ue: ue, bindingGeneration: rel.BindingGeneration}
+	if existing := s.obsoleteS1CleanupOwners[key]; existing != nil {
+		return
+	}
+	if s.obsoleteS1CleanupOwners == nil {
+		s.obsoleteS1CleanupOwners = make(map[obsoleteS1CleanupKey]*obsoleteS1CleanupOwner)
+	}
+	owner := &obsoleteS1CleanupOwner{
+		mmeUEID:           rel.MMEUES1APID,
+		remote:            rel.ENBAddr,
+		associationEpoch:  rel.AssociationEpoch,
+		enbUEID:           rel.ENBS1APID,
+		bindingGeneration: rel.BindingGeneration,
+		cleanupGeneration: rel.CleanupGeneration,
+		armGeneration:     1,
+	}
+	delay := time.Until(rel.Deadline)
+	if s.obsoleteS1CleanupRetryOverride > 0 {
+		delay = s.obsoleteS1CleanupRetryOverride
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	armGeneration := owner.armGeneration
+	owner.timer = time.AfterFunc(delay, func() {
+		s.dispatchObsoleteS1BindingCleanup(key, armGeneration)
+	})
+	s.obsoleteS1CleanupOwners[key] = owner
+	s.bumpS1TupleInvariantGenerationLocked()
+}
+
+// dispatchObsoleteS1BindingCleanup atomically transfers timer ownership to a
+// single active dispatch. The dispatch then takes the tuple barrier and only
+// retires the exact obsolete correlation record; it never sends, waits, or
+// mutates the authoritative S1 binding. This specialized operation is safe
+// while unrelated access procedures are active and cannot be rejected by a
+// transient generic-operation predicate.
+func (s *Server) dispatchObsoleteS1BindingCleanup(key obsoleteS1CleanupKey, armGeneration uint64) {
+	s.s1TupleMutationMu.Lock()
+	owner := s.obsoleteS1CleanupOwners[key]
+	if owner == nil || owner.armGeneration != armGeneration || owner.timer == nil || owner.dispatching {
+		s.s1TupleMutationMu.Unlock()
+		return
+	}
+	owner.timer = nil
+	owner.dispatching = true
+	s.bumpS1TupleInvariantGenerationLocked()
+	s.s1TupleMutationMu.Unlock()
+
+	if s.afterObsoleteS1CleanupDispatched != nil {
+		s.afterObsoleteS1CleanupDispatched(key.ue, key.bindingGeneration)
+	}
+	s.cleanupObsoleteS1BindingOwned(key.ue, owner.mmeUEID, 0, key.bindingGeneration)
+}
+
+// cleanupObsoleteS1BindingOwned retains its historical signature for focused
+// timer tests. expectedBindingGeneration is intentionally irrelevant: only
+// the immutable Context pointer and obsolete generation own this metadata.
+func (s *Server) cleanupObsoleteS1BindingOwned(ue *uecontext.Context, mmeUEID uint32, expectedBindingGeneration, obsoleteGeneration uint64) {
+	_ = expectedBindingGeneration
+	if ue == nil {
+		return
+	}
+	key := obsoleteS1CleanupKey{ue: ue, bindingGeneration: obsoleteGeneration}
+	s.s1TupleMutationMu.Lock()
+	registryOwner := s.obsoleteS1CleanupOwners[key]
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	var old *uecontext.ObsoleteS1BindingRelease
+	if indexedOK && indexed == ue {
+		ue.Lock()
+		old = ue.TakeObsoleteS1Release(func(rel *uecontext.ObsoleteS1BindingRelease) bool {
+			return rel != nil && rel.BindingGeneration == obsoleteGeneration && rel.MMEUES1APID == mmeUEID
+		})
+		if old != nil {
+			s.recordReleasedTemporaryS1TupleLocked(old.ENBAddr, old.AssociationEpoch, old.MMEUES1APID, old.ENBS1APID)
+			s.bumpS1TupleInvariantGenerationLocked()
+		}
+		ue.Unlock()
+	}
+	if registryOwner != nil {
+		if registryOwner.timer != nil {
+			registryOwner.timer.Stop()
+		}
+		delete(s.obsoleteS1CleanupOwners, key)
+		s.bumpS1TupleInvariantGenerationLocked()
+	}
+	s.s1TupleMutationMu.Unlock()
+	if old == nil {
+		return
+	}
+	s.log.Info("s1ap: obsolete replacement binding release timeout",
+		zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", old.ENBS1APID),
+		zap.Uint64("binding_generation", obsoleteGeneration), zap.String("action", "old-binding-release-timeout-tombstoned"))
+}
+
+// takeObsoleteS1ReleaseOwned atomically settles a live cleanup timer/dispatch
+// and leaves a process-lifetime epoch tombstone for duplicate/late Release
+// Complete and eNB-ID-only Reset correlation.
+func (s *Server) takeObsoleteS1ReleaseOwned(ue *uecontext.Context, match func(*uecontext.ObsoleteS1BindingRelease) bool) *uecontext.ObsoleteS1BindingRelease {
+	if ue == nil {
+		return nil
+	}
+	s.s1TupleMutationMu.Lock()
+	ue.Lock()
+	rel := ue.TakeObsoleteS1Release(match)
+	if rel != nil {
+		key := obsoleteS1CleanupKey{ue: ue, bindingGeneration: rel.BindingGeneration}
+		if owner := s.obsoleteS1CleanupOwners[key]; owner != nil {
+			if owner.timer != nil {
+				owner.timer.Stop()
+			}
+			delete(s.obsoleteS1CleanupOwners, key)
+			s.bumpS1TupleInvariantGenerationLocked()
+		}
+		s.recordReleasedTemporaryS1TupleLocked(rel.ENBAddr, rel.AssociationEpoch, rel.MMEUES1APID, rel.ENBS1APID)
+		s.bumpS1TupleInvariantGenerationLocked()
+	}
+	ue.Unlock()
+	s.s1TupleMutationMu.Unlock()
+	return rel
+}
+
+// classifyObsoleteS1ReleaseComplete atomically decides whether an exact
+// Release Complete belongs to a retained epoch tombstone or one live obsolete
+// owner. Timeout and terminal removal use the same tuple mutex, so neither can
+// publish a tombstone in a check->Manager-lookup gap and trigger a false
+// Unknown-MME/Unknown-Pair response.
+func (s *Server) classifyObsoleteS1ReleaseComplete(remote string, epoch uint64, mmeUEID, enbUEID uint32) (*uecontext.ObsoleteS1BindingRelease, bool) {
+	key := releasedTemporaryS1Key{Remote: remote, Epoch: epoch, ENBID: enbUEID}
+	s.s1TupleMutationMu.Lock()
+	defer s.s1TupleMutationMu.Unlock()
+	if s.isReleasedTemporaryS1TupleLocked(key, mmeUEID) {
+		return nil, true
+	}
+	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	if !ok {
+		return nil, false
+	}
+	ue.Lock()
+	rel := ue.TakeObsoleteS1Release(func(candidate *uecontext.ObsoleteS1BindingRelease) bool {
+		return candidate != nil && candidate.ENBAddr == remote && candidate.AssociationEpoch == epoch &&
+			candidate.MMEUES1APID == mmeUEID && candidate.ENBS1APID == enbUEID
+	})
+	if rel != nil {
+		ownerKey := obsoleteS1CleanupKey{ue: ue, bindingGeneration: rel.BindingGeneration}
+		if owner := s.obsoleteS1CleanupOwners[ownerKey]; owner != nil {
+			if owner.timer != nil {
+				owner.timer.Stop()
+			}
+			delete(s.obsoleteS1CleanupOwners, ownerKey)
+			s.bumpS1TupleInvariantGenerationLocked()
+		}
+		s.recordReleasedTemporaryS1TupleLocked(rel.ENBAddr, rel.AssociationEpoch, rel.MMEUES1APID, rel.ENBS1APID)
+		s.bumpS1TupleInvariantGenerationLocked()
+	}
+	ue.Unlock()
+	return rel, false
+}
+
+// cancelObsoleteS1CleanupOwnersForUE is terminal-removal settlement. It is
+// safe when a timer callback has already started: tuple serialization makes
+// exactly one side remove the registry entry, and the stale callback can only
+// observe a missing exact pointer/generation owner.
+func (s *Server) cancelObsoleteS1CleanupOwnersForUE(ue *uecontext.Context) {
+	if ue == nil {
+		return
+	}
+	s.s1TupleMutationMu.Lock()
+	ue.Lock()
+	for _, rel := range ue.ObsoleteS1Releases {
+		if rel != nil {
+			s.recordReleasedTemporaryS1TupleLocked(rel.ENBAddr, rel.AssociationEpoch, rel.MMEUES1APID, rel.ENBS1APID)
+		}
+	}
+	hadRecords := len(ue.ObsoleteS1Releases) != 0
+	ue.ObsoleteS1Releases = nil
+	ue.Unlock()
+	for key, owner := range s.obsoleteS1CleanupOwners {
+		if key.ue != ue {
+			continue
+		}
+		if owner != nil && owner.timer != nil {
+			owner.timer.Stop()
+		}
+		delete(s.obsoleteS1CleanupOwners, key)
+		s.bumpS1TupleInvariantGenerationLocked()
+	}
+	if hadRecords {
+		s.bumpS1TupleInvariantGenerationLocked()
+	}
+	s.s1TupleMutationMu.Unlock()
+}
+
+func (s *Server) findUEForReleaseComplete(remoteAddr string, p *pdu.PDU, mmeUEID uint32, mmePresent bool, enbUEID uint32, enbPresent bool) (*uecontext.Context, bool) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
+	if !mmePresent {
+		if p != nil {
+			s.sendErrorIndication(remoteAddr, p, mmeUEID, enbUEID, ies.CauseGroupProtocol, ies.CauseProtocolSemanticError)
+		}
+		return nil, false
+	}
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		if p != nil {
@@ -338,28 +663,33 @@ func (s *Server) findUEForReleaseComplete(remoteAddr string, p *pdu.PDU, mmeUEID
 		}
 		return nil, false
 	}
-	if enbUEID == 0 {
-		return ue, true
-	}
-
 	ue.Lock()
 	boundRemote := ue.ENBGlobalID
+	boundAssociationEpoch := ue.S1AssociationEpoch
 	boundENBID := ue.ENBS1APID
 	releasePending := ue.S1ReleasePending
 	releaseRemote := ue.S1ReleaseENBAddr
+	releaseAssociationEpoch := ue.S1ReleaseAssociationEpoch
 	releaseENBID := ue.S1ReleaseENBID
 	ue.Unlock()
 
-	if releasePending && releaseRemote == remoteAddr && (releaseENBID == 0 || releaseENBID == enbUEID) {
+	if mmePresent && enbPresent && releasePending && releaseRemote == remoteAddr &&
+		releaseAssociationEpoch == associationEpoch && releaseENBID == enbUEID {
 		return ue, true
 	}
-	if boundRemote != "" && boundRemote != remoteAddr {
+	if boundRemote == "" {
+		if p != nil {
+			s.sendErrorIndication(remoteAddr, p, mmeUEID, enbUEID, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownPairUES1APID)
+		}
+		return nil, false
+	}
+	if boundRemote != remoteAddr || (associationEpoch != 0 && boundAssociationEpoch != associationEpoch) {
 		if p != nil {
 			s.sendErrorIndication(remoteAddr, p, mmeUEID, enbUEID, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownMMEUES1APID)
 		}
 		return nil, false
 	}
-	if boundENBID != 0 && boundENBID != enbUEID {
+	if !enbPresent || boundENBID != enbUEID {
 		if p != nil {
 			s.sendErrorIndication(remoteAddr, p, mmeUEID, enbUEID, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownPairUES1APID)
 		}
@@ -371,19 +701,24 @@ func (s *Server) findUEForReleaseComplete(remoteAddr string, p *pdu.PDU, mmeUEID
 // handleInitialContextSetupResponse handles a successful Initial Context Setup response.
 // If an E-RAB setup list is present it extracts the eNB S1-U TEID/IP and sends a Modify Bearer Request.
 func (s *Server) handleInitialContextSetupResponse(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 	var mmeUEID uint32
 	var enbUEID uint32
+	var mmePresent bool
+	var enbPresent bool
 	var erabSetupList []byte
 	var erabFailedList []byte
 
 	for _, ie := range ieList {
 		switch ie.ID {
 		case pdu.IEMMEUES1APID:
-			id, _ := ies.DecodeMMEUEApID(ie.Value)
-			mmeUEID = id
+			if id, err := ies.DecodeMMEUEApID(ie.Value); err == nil {
+				mmeUEID, mmePresent = id, true
+			}
 		case pdu.IEENBS1APID:
-			id, _ := ies.DecodeENBUEApID(ie.Value)
-			enbUEID = id
+			if id, err := ies.DecodeENBUEApID(ie.Value); err == nil {
+				enbUEID, enbPresent = id, true
+			}
 		case pdu.IEERABSetupListCtxtSURes:
 			erabSetupList = append([]byte(nil), ie.Value...)
 		case pdu.IEERABFailedToSetupListCtxtSURes:
@@ -399,11 +734,6 @@ func (s *Server) handleInitialContextSetupResponse(remoteAddr string, p *pdu.PDU
 		zap.Int("erab_setup_list_len", len(erabSetupList)),
 		zap.Int("erab_failed_to_setup_list_len", len(erabFailedList)),
 	)
-
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
-	if !ok {
-		return
-	}
 
 	// Try to extract the eNB S1-U TEIDs from the E-RAB setup list (IE 51).
 	var erabSetups []icsResponseERABSetup
@@ -440,12 +770,27 @@ func (s *Server) handleInitialContextSetupResponse(remoteAddr string, p *pdu.PDU
 		}
 	}
 
+	ue, ordinaryBindingGeneration, releaseOperation, ok := s.beginInitialContextSetupOutcomeOperation(
+		remoteAddr, p, mmeUEID, mmePresent, enbUEID, enbPresent,
+	)
+	if !ok {
+		return
+	}
+	defer releaseOperation()
+	s.s1ReplacementMu.Lock()
+
 	ue.Lock()
 	attachStep := ue.AttachStep
-	if !isResumeICSAttachStep(attachStep) &&
-		(ue.S1BindingState != uecontext.S1BindingActive || ue.ENBGlobalID != remoteAddr || ue.ENBS1APID != enbUEID) {
+	bindingOwnerValid := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	bindingOwnerValid = bindingOwnerValid && ownerOK && owner == ue &&
+		s.s1Replacements[ue] == nil && !ue.S1ResetPending && !ue.S1TerminalRemovalPending &&
+		!ue.S1PathSwitchPending && ue.HOState == uecontext.HOStateNone &&
+		ue.S1BindingGeneration == ordinaryBindingGeneration
+	if !bindingOwnerValid {
 		bindingGeneration := ue.S1BindingGeneration
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		log.Debug("s1ap: Initial Context Setup Response ignored for stale S1 binding",
 			zap.Uint64("s1_binding_generation", bindingGeneration))
 		return
@@ -505,6 +850,10 @@ func (s *Server) handleInitialContextSetupResponse(remoteAddr string, p *pdu.PDU
 		ue.AttachStep = uecontext.AttachStepWaitingAttachCplt
 	}
 	ue.Unlock()
+	// The replacement transaction (or ordinary exact-outcome admission)
+	// remains owned while local E-RAB state is applied, but the global mutex
+	// must never be held across S11/SCTP/timer/repository work.
+	s.s1ReplacementMu.Unlock()
 
 	metrics.S1APMessagesTotal.WithLabelValues("InitialContextSetup", "inbound", "success").Inc()
 	s.armPostICSDebugWindow(ue, "initial_context_setup_response")
@@ -654,25 +1003,66 @@ func decodeICSResponseERABSetupItem(itemBytes []byte) (*icsResponseERABSetup, er
 
 // handleInitialContextSetupFailure handles an unsuccessful Initial Context Setup.
 func (s *Server) handleInitialContextSetupFailure(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 	var mmeUEID uint32
+	var enbUEID uint32
+	var mmePresent bool
+	var enbPresent bool
+	var causePresent, causeDecoded bool
+	var causeGroup ies.CauseGroup
+	var causeValue uint8
 
 	for _, ie := range ieList {
-		if ie.ID == pdu.IEMMEUES1APID {
-			id, _ := ies.DecodeMMEUEApID(ie.Value)
-			mmeUEID = id
+		switch ie.ID {
+		case pdu.IEMMEUES1APID:
+			if id, err := ies.DecodeMMEUEApID(ie.Value); err == nil {
+				mmeUEID, mmePresent = id, true
+			}
+		case pdu.IEENBS1APID:
+			if id, err := ies.DecodeENBUEApID(ie.Value); err == nil {
+				enbUEID, enbPresent = id, true
+			}
+		case pdu.IECause:
+			causePresent = true
+			if group, value, err := ies.DecodeCause(ie.Value); err == nil {
+				causeGroup, causeValue, causeDecoded = group, value, true
+			}
 		}
 	}
 
-	s.log.Warn("s1ap: Initial Context Setup Failure",
+	fields := []zap.Field{
 		zap.String("remote", remoteAddr),
-		zap.Uint32("mme_ue_id", mmeUEID))
+		zap.Uint32("mme_ue_id", mmeUEID),
+		zap.Uint32("enb_ue_id", enbUEID),
+		zap.Bool("cause_present", causePresent),
+		zap.Bool("cause_decoded", causeDecoded),
+	}
+	if causeDecoded {
+		fields = append(fields, zap.String("cause_group_name", ies.CauseGroupName(causeGroup)),
+			zap.Uint8("cause_group", uint8(causeGroup)), zap.Uint8("cause", causeValue),
+			zap.String("cause_name", ies.CauseName(causeGroup, causeValue)))
+	}
+	s.log.Warn("s1ap: Initial Context Setup Failure", fields...)
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, ordinaryBindingGeneration, releaseOperation, ok := s.beginInitialContextSetupOutcomeOperation(
+		remoteAddr, p, mmeUEID, mmePresent, enbUEID, enbPresent,
+	)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !ownerOK || owner != ue || s.s1Replacements[ue] != nil || ue.S1ResetPending || ue.S1TerminalRemovalPending ||
+		ue.S1PathSwitchPending || ue.HOState != uecontext.HOStateNone ||
+		ue.ENBGlobalID != remoteAddr || ue.S1AssociationEpoch != associationEpoch || ue.ENBS1APID != enbUEID ||
+		ue.S1BindingGeneration != ordinaryBindingGeneration {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return
+	}
 	attachStep := ue.AttachStep
 	ue.StopAllTimers()
 	if isResumeICSAttachStep(attachStep) {
@@ -681,12 +1071,13 @@ func (s *Server) handleInitialContextSetupFailure(remoteAddr string, p *pdu.PDU,
 		ue.AttachStep = uecontext.AttachStepNone
 	}
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
 	if !isResumeICSAttachStep(attachStep) {
 		// Release any S-GW session that was established before the ICS failure.
 		// sendDeleteSession is idempotent (checks SGWC_TEID before sending).
 		s.sendDeleteSession(ue)
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 	} else {
 		s.failDDNPagingIfPending(ue, "initial_context_setup_failure")
 		// For Service Request / active-flag TAU resume ICS failure: keep UE and S-GW session; UE stays in idle mode.
@@ -699,6 +1090,7 @@ func (s *Server) handleInitialContextSetupFailure(remoteAddr string, p *pdu.PDU,
 
 // handleErrorIndication handles an S1AP Error Indication from an eNB.
 func (s *Server) handleErrorIndication(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 	fields := []zap.Field{zap.String("remote", remoteAddr)}
 	if p != nil {
 		fields = append(fields,
@@ -712,16 +1104,20 @@ func (s *Server) handleErrorIndication(remoteAddr string, p *pdu.PDU, ieList []p
 	var causeGroup ies.CauseGroup
 	var cause uint8
 	var causePresent bool
+	var mmePresent bool
+	var enbPresent bool
 	for _, ie := range ieList {
 		switch ie.ID {
 		case pdu.IEMMEUES1APID:
 			if id, err := ies.DecodeMMEUEApID(ie.Value); err == nil {
 				mmeUEID = id
+				mmePresent = true
 				fields = append(fields, zap.Uint32("mme_ue_id", id))
 			}
 		case pdu.IEENBS1APID:
 			if id, err := ies.DecodeENBUEApID(ie.Value); err == nil {
 				enbUEID = id
+				enbPresent = true
 				fields = append(fields, zap.Uint32("enb_ue_id", id))
 			}
 		case pdu.IECause:
@@ -742,7 +1138,25 @@ func (s *Server) handleErrorIndication(remoteAddr string, p *pdu.PDU, ieList []p
 	if causePresent && causeGroup == ies.CauseGroupProtocol && cause == ies.CauseProtocolTransferSyntaxError {
 		s.failDDNPagingForSyntaxError(remoteAddr)
 	}
-	s.rollbackResumeICSOnErrorIndication(remoteAddr, mmeUEID, enbUEID)
+	if causePresent && classifyUnknownIDTerminal(causeGroup, cause) && mmePresent && enbPresent {
+		if s.noteS1ReplacementIncomingTerminal(s1AccessTuple{
+			Remote: remoteAddr, AssociationEpoch: associationEpoch,
+			MMEID: mmeUEID, ENBID: enbUEID,
+			HasMMEID: true, HasENBID: true,
+		}, "temporary-unknown-id-error-indication") {
+			metrics.S1APMessagesTotal.WithLabelValues("ErrorIndication", "inbound", "ok").Inc()
+			return
+		}
+	}
+	if causePresent && classifyUnknownIDTerminal(causeGroup, cause) &&
+		s.noteS1ReplacementOldTerminal(s1AccessTuple{
+			Remote: remoteAddr, AssociationEpoch: associationEpoch, MMEID: mmeUEID, ENBID: enbUEID,
+			HasMMEID: mmePresent, HasENBID: enbPresent,
+		}, "unknown-id-error-indication", false) {
+		metrics.S1APMessagesTotal.WithLabelValues("ErrorIndication", "inbound", "ok").Inc()
+		return
+	}
+	s.rollbackResumeICSOnErrorIndication(remoteAddr, associationEpoch, mmeUEID, enbUEID, mmePresent, enbPresent)
 	metrics.S1APMessagesTotal.WithLabelValues("ErrorIndication", "inbound", "ok").Inc()
 }
 
@@ -762,7 +1176,7 @@ func (s *Server) failDDNPagingForSyntaxError(remoteAddr string) {
 		targets := s.findStrictENBsForTAILocked(ue)
 		ue.Unlock()
 		for _, target := range targets {
-			if target != remoteAddr {
+			if target.Remote != remoteAddr {
 				continue
 			}
 			s.log.Warn("s1ap: eNB rejected DDN Paging PDU",
@@ -776,39 +1190,69 @@ func (s *Server) failDDNPagingForSyntaxError(remoteAddr string) {
 	}
 }
 
-func (s *Server) rollbackResumeICSOnErrorIndication(remoteAddr string, mmeUEID, enbUEID uint32) {
-	ue, ok := s.findUEByS1APIDs(remoteAddr, mmeUEID, enbUEID)
-	if !ok && mmeUEID != 0 {
-		ue, ok = s.ueManager.GetByMMEID(mmeUEID)
+func (s *Server) rollbackResumeICSOnErrorIndication(remoteAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32, mmePresent, enbPresent bool) {
+	if !mmePresent || !enbPresent {
+		return
 	}
+	ue, bindingGeneration, releaseOperation, ok := s.beginInitialContextSetupOutcomeOperation(
+		remoteAddr, &pdu.PDU{AssociationEpoch: associationEpoch}, mmeUEID, mmePresent, enbUEID, enbPresent,
+	)
 	if !ok {
 		return
 	}
-	s.logPostICSDebugWindow(ue, "resume_ics_error_indication",
-		zap.String("remote", remoteAddr),
-		zap.Uint32("error_enb_ue_id", enbUEID))
-
+	defer releaseOperation()
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	exactCurrentBinding := ownerOK && owner == ue && s.s1Replacements[ue] == nil &&
+		!ue.S1ResetPending && !ue.S1TerminalRemovalPending && !ue.S1PathSwitchPending &&
+		ue.HOState == uecontext.HOStateNone && ue.ENBGlobalID == remoteAddr &&
+		ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID &&
+		ue.S1BindingGeneration == bindingGeneration
+	if !exactCurrentBinding {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		s.log.Debug("s1ap: stale Error Indication ignored for non-current exact S1 pair",
+			zap.String("remote", remoteAddr), zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", enbUEID))
+		return
+	}
 	attachStep := ue.AttachStep
 	if !isResumeICSAttachStep(attachStep) {
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		return
 	}
 	resolvedMMEID := ue.MMEUES1APID
 	resolvedENBID := ue.ENBS1APID
 	imsi := ue.IMSI
+	var rollbackOldGUTI, rollbackPendingGUTI *emm.GUTI
+	if isTAUActiveResumeStep(attachStep) && ue.TAUCompletePending {
+		rollbackOldGUTI, rollbackPendingGUTI = abortPendingTAUCompleteLocked(ue)
+	}
 	ue.SetEMMState(emm.StateRegistered)
 	ue.SetECMState(emm.ECMIdle)
 	ue.AttachStep = uecontext.AttachStepNone
 	s.invalidateASSecuritySnapshotLoggedLocked(ue, "resume-rollback")
 	ue.ENBS1APID = 0
 	ue.ENBGlobalID = ""
+	ue.S1AssociationEpoch = 0
 	ue.ENBU_TEID = 0
 	ue.ENBU_IP = nil
 	ue.S1ReleasePending = false
 	ue.S1ReleaseENBID = 0
 	ue.S1ReleaseENBAddr = ""
+	ue.S1ReleaseAssociationEpoch = 0
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
+	if rollbackPendingGUTI != nil {
+		s.ueManager.RemoveGUTIAlias(ue, rollbackPendingGUTI)
+	}
+	if rollbackOldGUTI != nil {
+		s.ueManager.AddGUTIAlias(ue, rollbackOldGUTI)
+	}
+	s.logPostICSDebugWindow(ue, "resume_ics_error_indication",
+		zap.String("remote", remoteAddr),
+		zap.Uint32("error_enb_ue_id", enbUEID))
 	s.failDDNPagingIfPending(ue, "resume_error_indication")
 
 	logMsg := "s1ap: access resume failed; UE restored to ECM-IDLE"
@@ -876,12 +1320,30 @@ func decodeCriticalityDiagnosticsFields(data []byte) []zap.Field {
 }
 
 // sendUEContextReleaseCommand sends a UE Context Release Command with NAS/normal-release cause.
-func (s *Server) sendUEContextReleaseCommand(enbAddr string, mmeUEID, enbUEID uint32) {
-	s.sendUEContextReleaseCommandCause(enbAddr, mmeUEID, enbUEID, ies.CauseGroupNAS, 0)
+func (s *Server) sendUEContextReleaseCommand(enbAddr string, mmeUEID, enbUEID uint32) error {
+	return s.sendUEContextReleaseCommandCause(enbAddr, mmeUEID, enbUEID, ies.CauseGroupNAS, 0)
+}
+
+func (s *Server) sendUEContextReleaseCommandConfirmed(enbAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32, timeout time.Duration) error {
+	return s.sendUEContextReleaseCommandCauseWithSender(enbAddr, mmeUEID, enbUEID, ies.CauseGroupNAS, 0,
+		func(remote string, msg []byte) error {
+			return s.sendToAssociationConfirmed(remote, associationEpoch, msg, timeout)
+		})
 }
 
 // sendUEContextReleaseCommandCause sends a UE Context Release Command with a caller-specified cause.
-func (s *Server) sendUEContextReleaseCommandCause(enbAddr string, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8) {
+func (s *Server) sendUEContextReleaseCommandCause(enbAddr string, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8) error {
+	return s.sendUEContextReleaseCommandCauseWithSender(enbAddr, mmeUEID, enbUEID, group, cause, s.sendToAddr)
+}
+
+func (s *Server) sendUEContextReleaseCommandCauseOnAssociation(enbAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8) error {
+	return s.sendUEContextReleaseCommandCauseWithSender(enbAddr, mmeUEID, enbUEID, group, cause,
+		func(remote string, msg []byte) error {
+			return s.sendToAssociationConfirmed(remote, associationEpoch, msg, s1ReplacementSCTPWriteTimeout)
+		})
+}
+
+func (s *Server) sendUEContextReleaseCommandCauseWithSender(enbAddr string, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8, sender func(string, []byte) error) error {
 	idsValue := encodeUES1APIDs(mmeUEID, enbUEID)
 	causeValue := ies.EncodeCause(group, cause)
 	ieList := []pdu.ProtocolIE{
@@ -889,6 +1351,15 @@ func (s *Server) sendUEContextReleaseCommandCause(enbAddr string, mmeUEID, enbUE
 		{ID: pdu.IECause, Criticality: aper.CriticalityIgnore, Value: causeValue},
 	}
 	msg := pdu.BuildInitiatingMessage(pdu.ProcUEContextRelease, aper.CriticalityReject, ieList)
+	err := sender(enbAddr, msg)
+	if err != nil {
+		s.log.Warn("s1ap: UE Context Release Command write failed",
+			zap.String("remote", enbAddr),
+			zap.Uint32("mme_ue_id", mmeUEID),
+			zap.Uint32("enb_ue_id", enbUEID),
+			zap.Error(err))
+		return err
+	}
 	s.log.Info("s1ap: UE Context Release Command sent",
 		zap.String("remote", enbAddr),
 		zap.Uint32("mme_ue_id", mmeUEID),
@@ -898,12 +1369,18 @@ func (s *Server) sendUEContextReleaseCommandCause(enbAddr string, mmeUEID, enbUE
 		zap.Uint8("cause", cause),
 		zap.String("cause_name", ies.CauseName(group, cause)),
 		zap.String("ue_s1ap_ids_hex", hex.EncodeToString(idsValue)))
-	s.sendToAddr(enbAddr, msg)
 	metrics.S1APMessagesTotal.WithLabelValues("UEContextRelease", "outbound", "command").Inc()
+	return nil
 }
 
 // HandleRABRResult is called when a Release Access Bearers Response arrives.
 func (s *Server) HandleRABRResult(mmeUEID uint32, result *gtpv2.ReleaseAccessBearersResult, err error) {
+	if s.handleS1ReplacementRABRResult(mmeUEID, result, err) {
+		return
+	}
+	if s.handleS1DisconnectRABRResult(mmeUEID, result, err) {
+		return
+	}
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		return
@@ -914,8 +1391,14 @@ func (s *Server) HandleRABRResult(mmeUEID uint32, result *gtpv2.ReleaseAccessBea
 		ue.Unlock()
 		return
 	}
-	if tx := ue.S1ReleaseRABR; tx != nil && result != nil {
-		if session := tx.Sessions[rabrSessionKey(result.Peer, result.RequestedSGWCTEID)]; session != nil {
+	tx := ue.S1ReleaseRABR
+	if tx == nil || tx.CommandSent || result == nil || result.TransactionID != tx.ID ||
+		tx.BindingGeneration != ue.S1BindingGeneration || tx.BindingGeneration != ue.S1ReleaseGeneration {
+		ue.Unlock()
+		return
+	}
+	{
+		if session := tx.Sessions[rabrSessionKey(result.Peer, result.RequestedSGWCTEID)]; session != nil && session.Result == uecontext.RABRSessionPending {
 			session.ResponseAt = time.Now()
 			session.ResponseHeaderTEID = result.ResponseHeaderTEID
 			session.Cause = result.Cause
@@ -931,7 +1414,10 @@ func (s *Server) HandleRABRResult(mmeUEID uint32, result *gtpv2.ReleaseAccessBea
 		action.LogFields = append(action.LogFields, zap.Error(err))
 	}
 	s.log.Info("s1ap: RABR release transaction completed", action.LogFields...)
-	s.sendUEContextReleaseCommandCause(action.ENBAddr, mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause)
+	if err := s.sendUEContextReleaseCommandCauseOnAssociation(action.ENBAddr, action.AssociationEpoch,
+		mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause); err != nil {
+		s.log.Warn("s1ap: exact post-RABR Release Command failed", append(action.LogFields, zap.Error(err))...)
+	}
 }
 
 func clearUEAccessPathsLocked(ue *uecontext.Context) {
@@ -944,6 +1430,15 @@ func clearUEAccessPathsLocked(ue *uecontext.Context) {
 		pdn.ENBU_TEID = 0
 		pdn.ENBU_IP = nil
 		pdn.ERABEstablished = false
+		// A Release Access Bearers transition invalidates the previous MBR
+		// acceptance. A later ICS must establish a fresh, correlated S11 FORW
+		// result before this PDN can return to active.
+		pdn.ModifyBearerSent = false
+		pdn.ModifyBearerAccepted = false
+		pdn.ModifyBearerFailed = false
+		pdn.ModifyBearerDeferred = false
+		pdn.ModifyBearerFallbackSent = false
+		pdn.ModifyBearerRetryAttempts = 0
 		if pdn.State != "pdn-disconnect-delete-session-pending" {
 			pdn.State = "idle"
 		}
@@ -961,18 +1456,40 @@ func clearUEAccessPathsLocked(ue *uecontext.Context) {
 	}
 }
 
-func (s *Server) beginPreservedS1Release(ue *uecontext.Context, remoteAddr string, enbUEID uint32, causeGroup ies.CauseGroup, causeValue uint8) {
+// ueAccessPathsClearedLocked proves that an ECM-IDLE Context has no local
+// eNB transport address/TEID or established E-RAB left to destroy. InitialUE
+// TAU may use the rollback-to-idle path only from this pre-procedure state;
+// clearing a previously active access path requires owned S11 RABR instead.
+func ueAccessPathsClearedLocked(ue *uecontext.Context) bool {
+	if ue == nil || ue.ENBU_TEID != 0 || len(ue.ENBU_IP) != 0 {
+		return false
+	}
+	for _, pdn := range ue.PDNs {
+		if pdn != nil && (pdn.ENBU_TEID != 0 || len(pdn.ENBU_IP) != 0 || pdn.ERABEstablished) {
+			return false
+		}
+	}
+	for _, bearer := range ue.DedicatedBearers {
+		if bearer != nil && (bearer.ENBS1UTEID != 0 || len(bearer.ENBS1UIP) != 0 || bearer.ERABEstablished) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) beginPreservedS1Release(ue *uecontext.Context, remoteAddr string, associationEpoch uint64, enbUEID uint32, causeGroup ies.CauseGroup, causeValue uint8) {
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	emmState := ue.EMMState
 	imsi := ue.IMSI
 	if emmState != emm.StateTrackingAreaUpdating {
-		ue.StopAllTimers()
+		s.stopS1AccessTimersLocked(ue)
 	}
 	ue.LastReleaseCause = ies.CauseName(causeGroup, causeValue)
 	ue.S1ReleasePending = true
 	ue.S1ReleaseENBID = enbUEID
 	ue.S1ReleaseENBAddr = remoteAddr
+	ue.S1ReleaseAssociationEpoch = associationEpoch
 	ue.S1ReleaseGeneration = ue.S1BindingGeneration
 	ue.S1ReleaseCauseGroup = uint8(causeGroup)
 	ue.S1ReleaseCauseValue = causeValue
@@ -992,7 +1509,11 @@ func (s *Server) beginPreservedS1Release(ue *uecontext.Context, remoteAddr strin
 	if s.startPreservedS1ReleaseRABR(ue) {
 		return
 	}
-	s.sendUEContextReleaseCommandCause(remoteAddr, mmeUEID, enbUEID, causeGroup, causeValue)
+	if err := s.sendUEContextReleaseCommandCauseOnAssociation(remoteAddr, associationEpoch, mmeUEID, enbUEID, causeGroup, causeValue); err != nil {
+		s.log.Warn("s1ap: exact preserved Release Command failed",
+			zap.String("remote", remoteAddr), zap.Uint64("association_epoch", associationEpoch),
+			zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", enbUEID), zap.Error(err))
+	}
 }
 
 func rabrSessionKey(peer string, teid uint32) string {
@@ -1011,10 +1532,14 @@ func classifyRABRSessionResult(cause uint8, err error) uecontext.RABRSessionResu
 
 func (s *Server) buildS1ReleaseRABRTransactionLocked(ue *uecontext.Context) *uecontext.S1ReleaseRABRTransaction {
 	tx := &uecontext.S1ReleaseRABRTransaction{
-		ID:           fmt.Sprintf("rabr-%d-%d", ue.MMEUES1APID, time.Now().UnixNano()),
-		StartedAt:    time.Now(),
-		ReleaseCause: ue.LastReleaseCause,
-		Sessions:     make(map[string]*uecontext.S1ReleaseRABRSession),
+		ID:                fmt.Sprintf("rabr-%d-%d", ue.MMEUES1APID, time.Now().UnixNano()),
+		BindingGeneration: ue.S1ReleaseGeneration,
+		ENBAddr:           ue.S1ReleaseENBAddr,
+		AssociationEpoch:  ue.S1ReleaseAssociationEpoch,
+		ENBUEID:           ue.S1ReleaseENBID,
+		StartedAt:         time.Now(),
+		ReleaseCause:      ue.LastReleaseCause,
+		Sessions:          make(map[string]*uecontext.S1ReleaseRABRSession),
 	}
 	for _, pdn := range sortedPDNContextsLocked(ue) {
 		if pdn == nil || pdn.SGWAddress == "" || pdn.SGWC_TEID == 0 || pdnDisconnectInProgress(pdn) {
@@ -1082,7 +1607,7 @@ func (s *Server) startPreservedS1ReleaseRABR(ue *uecontext.Context) bool {
 		selectedKeys = append(selectedKeys, session.Key)
 	}
 	ue.StartTimer(s1ReleaseRABRTimerName, s1ReleaseRABRTimeout, func() {
-		s.handleS1ReleaseRABRTimeout(mmeUEID)
+		s.handleS1ReleaseRABRTimeout(mmeUEID, tx.ID)
 	})
 	ue.Unlock()
 
@@ -1136,21 +1661,25 @@ func (s *Server) startPreservedS1ReleaseRABR(ue *uecontext.Context) bool {
 				zap.Error(err))
 			if action != nil {
 				s.log.Warn("s1ap: finalizing S1 release with local RABR send failures", action.LogFields...)
-				s.sendUEContextReleaseCommandCause(action.ENBAddr, mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause)
+				if releaseErr := s.sendUEContextReleaseCommandCauseOnAssociation(action.ENBAddr, action.AssociationEpoch,
+					mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause); releaseErr != nil {
+					s.log.Warn("s1ap: exact local-RABR-failure Release Command failed", append(action.LogFields, zap.Error(releaseErr))...)
+				}
 			}
 		}
 	}
 	return true
 }
 
-func (s *Server) handleS1ReleaseRABRTimeout(mmeUEID uint32) {
+func (s *Server) handleS1ReleaseRABRTimeout(mmeUEID uint32, transactionID string) {
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		return
 	}
 	ue.Lock()
 	tx := ue.S1ReleaseRABR
-	if tx == nil || tx.CommandSent {
+	if tx == nil || tx.CommandSent || tx.ID != transactionID || !ue.S1ReleasePending ||
+		tx.BindingGeneration != ue.S1BindingGeneration || tx.BindingGeneration != ue.S1ReleaseGeneration {
 		ue.Unlock()
 		return
 	}
@@ -1164,7 +1693,10 @@ func (s *Server) handleS1ReleaseRABRTimeout(mmeUEID uint32) {
 	ue.Unlock()
 	if action != nil {
 		s.log.Warn("s1ap: RABR transaction timed out", action.LogFields...)
-		s.sendUEContextReleaseCommandCause(action.ENBAddr, mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause)
+		if err := s.sendUEContextReleaseCommandCauseOnAssociation(action.ENBAddr, action.AssociationEpoch,
+			mmeUEID, action.ENBUEID, action.CauseGroup, action.Cause); err != nil {
+			s.log.Warn("s1ap: exact timed-out RABR Release Command failed", append(action.LogFields, zap.Error(err))...)
+		}
 	}
 }
 
@@ -1226,11 +1758,12 @@ func (s *Server) maybeFinalizePreservedS1ReleaseLocked(ue *uecontext.Context) *s
 		zap.Uint8s("causes", causes),
 	}
 	return &s1ReleaseRABRAction{
-		ENBAddr:    enbAddr,
-		ENBUEID:    enbUEID,
-		CauseGroup: group,
-		Cause:      cause,
-		LogFields:  fields,
+		ENBAddr:          enbAddr,
+		AssociationEpoch: ue.S1ReleaseAssociationEpoch,
+		ENBUEID:          enbUEID,
+		CauseGroup:       group,
+		Cause:            cause,
+		LogFields:        fields,
 	}
 }
 

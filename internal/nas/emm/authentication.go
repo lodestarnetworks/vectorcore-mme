@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import "fmt"
@@ -30,7 +32,10 @@ func DecodeAuthenticationResponse(data []byte) (*AuthenticationResponse, error) 
 		return nil, fmt.Errorf("emm: AuthResponse too short: %d bytes", len(data))
 	}
 	resLen := int(data[0])
-	if 1+resLen > len(data) {
+	if resLen < 4 || resLen > 16 {
+		return nil, fmt.Errorf("emm: AuthResponse RES length must be 4..16")
+	}
+	if 1+resLen != len(data) {
 		return nil, fmt.Errorf("emm: AuthResponse RES truncated")
 	}
 	return &AuthenticationResponse{RES: data[1 : 1+resLen]}, nil
@@ -42,4 +47,34 @@ func EncodeAuthenticationReject() []byte {
 		PDEPSMobilityMgmt | SecurityHeaderPlain<<4,
 		MsgAuthenticationReject,
 	}
+}
+
+// AuthenticationFailure is the cause and optional AUTS from TS 24.301 8.2.5.
+// AUTS is present only for synchronization failure, and is never logged.
+type AuthenticationFailure struct {
+	Cause uint8
+	AUTS  []byte
+}
+
+// DecodeAuthenticationFailure decodes the message body, excluding its two-byte
+// plain NAS header. TS 24.301 9.9.3.1 defines IEI 0x30 with 14 AUTS octets.
+func DecodeAuthenticationFailure(data []byte) (*AuthenticationFailure, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("emm: AuthFailure missing cause")
+	}
+	failure := &AuthenticationFailure{Cause: data[0]}
+	switch failure.Cause {
+	case CauseMACFailure, CauseNonEPSAuthenticationUnacceptable:
+		if len(data) != 1 {
+			return nil, fmt.Errorf("emm: AuthFailure unexpected parameter")
+		}
+	case CauseSynchFailure:
+		if len(data) != 17 || data[1] != 0x30 || data[2] != 14 {
+			return nil, fmt.Errorf("emm: AuthFailure invalid AUTS parameter")
+		}
+		failure.AUTS = append([]byte(nil), data[3:]...)
+	default:
+		return nil, fmt.Errorf("emm: AuthFailure unsupported cause")
+	}
+	return failure, nil
 }

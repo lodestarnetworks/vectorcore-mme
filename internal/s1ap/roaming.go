@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -67,7 +69,7 @@ func (s *Server) classifyRoaming(ue *uecontext.Context, imsi string) error {
 		}
 		state.LogicalPGWInterface = uecontext.LogicalPGWInterfaceS8
 	} else {
-		state.SelectedHSSRealm, state.HSSRealmSource = s.diameterOriginRealm, "local"
+		state.SelectedHSSRealm, state.HSSRealmSource = s.nfCfg.OriginRealm, "local"
 	}
 	ue.Lock()
 	ue.Roaming = state
@@ -159,4 +161,38 @@ func (s *Server) sendPURForUE(ue *uecontext.Context) {
 	if ok {
 		go s.s6a.SendPUR(req.SubscriberIMSI)
 	}
+}
+
+// Optional interface keeps legacy embeddings source-compatible. Runtime S6a
+// handlers implement both methods; an embedding without them fails closed.
+type resynchronizingS6aClient interface {
+	SendResynchronizationAIR(string, [3]byte, uint32, []byte) error
+	SendResynchronizationAIRToHSS(roaming.S6aRequest, uint32, []byte) error
+}
+
+func (s *Server) sendResynchronizationAIRForUE(ue *uecontext.Context, resync []byte) error {
+	if len(resync) != 30 {
+		return fmt.Errorf("s1ap: invalid resynchronization length")
+	}
+	client, supported := s.s6a.(resynchronizingS6aClient)
+	if !supported {
+		return fmt.Errorf("s1ap: S6a resynchronization unsupported")
+	}
+	req, routed := s.routedS6aRequest(ue)
+	ue.Lock()
+	id, imsi := ue.MMEUES1APID, ue.IMSI
+	ue.Unlock()
+	if s.roamingConfigured {
+		if !routed {
+			return fmt.Errorf("s1ap: missing verified resynchronization HSS destination")
+		}
+		return client.SendResynchronizationAIRToHSS(req, id, resync)
+	}
+	encoded, err := ies.EncodePLMN(s.nfCfg.MCC, s.nfCfg.MNC)
+	if err != nil {
+		return err
+	}
+	var visited [3]byte
+	copy(visited[:], encoded)
+	return client.SendResynchronizationAIR(imsi, visited, id, resync)
 }

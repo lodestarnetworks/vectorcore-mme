@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -62,13 +64,27 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 		zap.String("peer_mme", peerAddr),
 		zap.String("procedure", "InterMMETAU"),
 	)
+	if !s.s1AccessMobilityAllowed() {
+		log.Warn("s10: inter-MME TAU is fail-closed in .21 pending exact S11 ownership")
+		// EMM cause 10 explicitly tells the UE that its retained network
+		// context is no longer usable and drives a clean Attach. Cause 17
+		// would instead put TAU into T3411/T3402 retry backoff, which is the
+		// wrong recovery policy for deliberately unsupported inter-MME
+		// context transfer (3GPP TS 24.301, 5.5.3.2.5/5.5.3.2.6).
+		s.sendTAUReject(mmeUEID, emm.CauseImplicitlyDetached)
+		if err := s.releaseTemporaryS1Context(tempUE); err != nil {
+			log.Warn("s10: failed to release unsupported inter-MME TAU context", zap.Error(err))
+		}
+		metrics.InterMMETAUTotal.WithLabelValues("unsupported").Inc()
+		return
+	}
 
 	// Build Sender F-TEID: IP from our S10 local address; TEID is filled by SendContextRequest.
 	localFTEID, err := s10.BuildSenderFTEID(s.s10.LocalAddr(), 0)
 	if err != nil {
 		log.Warn("s10: cannot build Sender F-TEID", zap.Error(err))
 		s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
 		return
 	}
@@ -82,7 +98,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 	if err != nil {
 		log.Warn("s10: SendContextRequest failed", zap.Error(err))
 		s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
 		return
 	}
@@ -96,7 +112,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 	case <-timer.C:
 		log.Warn("s10: Context Request timed out")
 		s.sendTAUReject(mmeUEID, emm.CauseImplicitlyDetached)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_timeout").Inc()
 		return
 	}
@@ -104,7 +120,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 	if result.Err != nil {
 		log.Warn("s10: Context Response error", zap.Error(result.Err))
 		s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
 		return
 	}
@@ -113,7 +129,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 	if resp.Cause != gtpv2.CauseRequestAccepted {
 		log.Warn("s10: Context Response rejected", zap.Uint8("cause", resp.Cause))
 		s.sendTAUReject(mmeUEID, emm.CauseImplicitlyDetached)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
 		return
 	}
@@ -129,6 +145,24 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 
 	mm := resp.MMContext
 	pdn := resp.PDNConnection
+	apn := mm.APN
+	if apn == "" {
+		apn = pdn.APN
+	}
+	importedPDN := &uecontext.PDNContext{
+		APN: apn, UEIPv4: pdn.UEIPv4, UEIPv6: pdn.UEIPv6,
+		NetworkPDNType: recoveryPDNType(pdn.PDNType, pdn.UEIPv4, pdn.UEIPv6),
+	}
+	if (ipv4OnlyIMSService(apn, 0) || ipv4OnlyIMSService(pdn.APN, 0)) && pdnHasIPv6(importedPDN) {
+		log.Warn("s10: refusing imported IPv6 IMS/VoLTE session")
+		tempUE.Lock()
+		mmeUEID := tempUE.MMEUES1APID
+		tempUE.Unlock()
+		s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
+		s.removeUEContext(tempUE)
+		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
+		return
+	}
 
 	// Derive NAS keys from the imported KASME.
 	knasInt, knasEnc, err := security.DeriveNASKeys(mm.KASME, mm.IntAlg, mm.EncAlg)
@@ -138,7 +172,7 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 		mmeUEID := tempUE.MMEUES1APID
 		tempUE.Unlock()
 		s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.InterMMETAUTotal.WithLabelValues("ctx_not_found").Inc()
 		return
 	}
@@ -171,7 +205,10 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 	tempUE.SGWU_IP = pdn.SGWU_FTEID.IP
 	tempUE.ENBU_TEID = pdn.ENBU_FTEID.TEID
 	tempUE.ENBU_IP = pdn.ENBU_FTEID.IP
-	tempUE.UEIPv4 = pdn.UEIPv4
+	tempUE.UEIPv4 = append(net.IP(nil), pdn.UEIPv4...)
+	tempUE.UEIPv6 = append(net.IP(nil), pdn.UEIPv6...)
+	tempUE.IPv6PrefixLength = pdn.IPv6PrefixLength
+	tempUE.NetworkPDNType = recoveryPDNType(pdn.PDNType, pdn.UEIPv4, pdn.UEIPv6)
 	if pdn.APN != "" && tempUE.APN == "" {
 		tempUE.APN = pdn.APN
 	}
@@ -215,25 +252,16 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 	// If S6a is a real client, send ULR and wait for ULA before completing TAU.
 	_, s6aNoop := s.s6a.(NoopS6aClient)
 	if !s6aNoop {
-		plmnBytes, err := security.EncodePLMN(s.nfCfg.MCC, s.nfCfg.MNC)
-		if err != nil || len(plmnBytes) != 3 {
-			log.Error("s10: failed to encode S6a visited PLMN", zap.Error(err))
-			s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
-			return
-		}
-		var plmn [3]byte
-		copy(plmn[:], plmnBytes)
 		tempUE.Lock()
 		tempUE.AttachStep = uecontext.AttachStepWaitingULAInterMMETAU
-		imsi := tempUE.IMSI
 		tempUE.Unlock()
 
-		if err := s.s6a.SendULR(imsi, plmn, mmeUEID); err != nil {
+		if err := s.sendULRForUE(tempUE); err != nil {
 			log.Error("s10: SendULR after context import failed", zap.Error(err))
 			s.sendTAUReject(mmeUEID, emm.CauseNetworkFailure)
 			_ = s.s10.SendContextAcknowledge(oldMMEAddr, resp.SenderFTEID.TEID,
 				gtpv2.CauseRequestDenied)
-			s.ueManager.Remove(tempUE)
+			s.removeUEContext(tempUE)
 			metrics.InterMMETAUTotal.WithLabelValues("ulr_error").Inc()
 		}
 		return
@@ -268,9 +296,8 @@ func (s *Server) finishInterMMETAU(ue *uecontext.Context, log *zap.Logger, s10Ad
 	ue.Lock()
 	step := ue.AttachStep
 	ue.Unlock()
-	if step == uecontext.AttachStepNone &&
-		s.operCfg.EMMInformation.Enabled && s.operCfg.EMMInformation.SendAfterTAU {
-		go s.sendEMMInformation(mmeUEID, "tau", log)
+	if step == uecontext.AttachStepNone {
+		s.sendPostTAUEMMInformation(ue, log)
 	}
 
 	// Acknowledge the context transfer to the old MME.
@@ -292,35 +319,18 @@ func (s *Server) finishInterMMETAU(ue *uecontext.Context, log *zap.Logger, s10Ad
 // sendInterMMETAUMBR allocates a new local S11 TEID and sends a Modify Bearer Request
 // to notify the SGW of the new MME's control-plane endpoint.
 func (s *Server) sendInterMMETAUMBR(ue *uecontext.Context, log *zap.Logger) {
-	ue.Lock()
-	sgwcTEID := ue.SGWC_TEID
-	if sgwcTEID == 0 {
-		ue.Unlock()
-		return // no S11 session to update
-	}
-	ebi := ue.DefaultEBI
-	sgwAddr := ue.SGWAddress
-	enbuTEID := ue.ENBU_TEID
-	enbuIP := ue.ENBU_IP
-	mmeUEID := ue.MMEUES1APID
 	localTEID := s11teid.AllocateTEID()
-	ue.LocalS11TEID = localTEID
-	ue.Unlock()
-
-	req := &gtpv2.ModifyBearerRequest{
-		SGWAddress: sgwAddr,
-		SGWC_TEID:  sgwcTEID,
-		EBI:        ebi,
-		ENBU_TEID:  enbuTEID,
-		ENBU_IP:    enbuIP,
-		RATType:    gtpv2.RATTypeEUTRAN,
-		MMEC_TEID:  localTEID,
-		MMEC_IP:    net.IP(s.s11LocalIP),
-	}
-	if err := s.s11.SendMBR(mmeUEID, req); err != nil {
-		log.Warn("s10: inter-MME TAU MBR failed (data path may degrade)",
-			zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
+	owner, req, ownerErr := s.publishInterMMETAUMBR(ue, localTEID)
+	if ownerErr != nil {
+		log.Warn("s10: inter-MME TAU MBR owner rejected",
+			zap.Error(ownerErr))
 		metrics.InterMMETAUTotal.WithLabelValues("s11_error").Inc()
+		return
+	}
+	if err := s.s11.SendMBR(owner.MMEUEID, req); err != nil {
+		log.Warn("s10: inter-MME TAU MBR failed (data path may degrade)",
+			zap.Uint32("mme_ue_id", owner.MMEUEID), zap.Error(err))
+		s.HandleMBRResult(owner.MMEUEID, owner.CorrelationID, nil, err)
 	}
 }
 
@@ -349,6 +359,19 @@ func (s *Server) HandleContextRequest(srcAddr string, req *s10.ContextRequest) (
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	imsi := ue.IMSI
+	qci := uint8(0)
+	if primary := ue.PDNs[ue.APN]; primary != nil {
+		qci = primary.QCI
+	}
+	exportedPDN := &uecontext.PDNContext{
+		APN: ue.APN, UEIPv4: ue.UEIPv4, UEIPv6: ue.UEIPv6,
+		NetworkPDNType: recoveryPDNType(ue.NetworkPDNType, ue.UEIPv4, ue.UEIPv6),
+	}
+	if ipv4OnlyIMSService(ue.APN, qci) && pdnHasIPv6(exportedPDN) {
+		ue.Unlock()
+		log.Warn("s10: refusing export of IPv6 IMS/VoLTE session")
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
 	resp := &s10.ContextResponse{
 		Cause: gtpv2.CauseRequestAccepted,
 		IMSI:  imsi,
@@ -380,8 +403,11 @@ func (s *Server) HandleContextRequest(srcAddr string, req *s10.ContextRequest) (
 				TEID:          ue.ENBU_TEID,
 				IP:            ue.ENBU_IP,
 			},
-			UEIPv4: ue.UEIPv4,
-			APN:    ue.APN,
+			PDNType:          recoveryPDNType(ue.NetworkPDNType, ue.UEIPv4, ue.UEIPv6),
+			UEIPv4:           append(net.IP(nil), ue.UEIPv4...),
+			UEIPv6:           append(net.IP(nil), ue.UEIPv6...),
+			IPv6PrefixLength: ue.IPv6PrefixLength,
+			APN:              ue.APN,
 		},
 	}
 	ue.Unlock()
@@ -411,6 +437,7 @@ func (s *Server) HandleContextAcknowledge(mmeUEID uint32, cause uint8) {
 
 	ue.Lock()
 	enbAddr := ue.ENBGlobalID
+	associationEpoch := ue.S1AssociationEpoch
 	enbUEID := ue.ENBS1APID
 	ecmState := ue.ECMState
 	wasAttached := ue.EMMState == emm.StateRegistered
@@ -424,13 +451,16 @@ func (s *Server) HandleContextAcknowledge(mmeUEID uint32, cause uint8) {
 
 	// Release the S1 signalling connection if the UE was ECM-CONNECTED.
 	if ecmState == emm.ECMConnected && enbAddr != "" {
-		s.sendUEContextReleaseCommandCause(enbAddr, mmeUEID, enbUEID,
-			ies.CauseGroupNAS, ies.CauseNASDetach)
+		if err := s.sendUEContextReleaseCommandCauseOnAssociation(enbAddr, associationEpoch, mmeUEID, enbUEID,
+			ies.CauseGroupNAS, ies.CauseNASDetach); err != nil {
+			log.Warn("s10: exact transferred-context Release Command failed",
+				zap.Uint64("association_epoch", associationEpoch), zap.Error(err))
+		}
 	}
 
 	// Remove from all manager indexes. Do NOT send a Delete Session Request —
 	// the S11 bearer is transferred to the new MME, not torn down.
-	s.ueManager.Remove(ue)
+	s.removeUEContext(ue)
 	if wasAttached {
 		metrics.AttachedUEs.Dec()
 	}

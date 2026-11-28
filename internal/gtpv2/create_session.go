@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import (
@@ -9,12 +11,17 @@ import (
 // CreateSessionRequest holds the parameters for a GTPv2-C Create Session Request
 // (TS 29.274 §7.2.1). The MME sends this to the S-GW on S11.
 type CreateSessionRequest struct {
+	// CorrelationID is a local, immutable owner token. It is never encoded on
+	// the wire; S11 returns it with every success, decode-error and timeout
+	// callback so the MME cannot infer ownership from a reused UE identifier.
+	CorrelationID           string
 	SGWAddress              string
 	IMSI                    string
 	MSISDN                  string
 	APN                     string
 	RATType                 uint8
 	ServingNetwork          [3]byte // PLMN BCD (MCC+MNC encoded per TS 24.008 §10.5.1.13)
+	SGWC_TEID               uint32  // existing S-GW S11 C-plane TEID for a subsequent PDN; zero for the initial PDN
 	LocalS11TEID            uint32
 	LocalS11IP              net.IP
 	PGWIP                   net.IP  // PGW S5/S8 GTP-C address (mandatory for S-GW to forward to PGW)
@@ -30,16 +37,7 @@ type CreateSessionRequest struct {
 	PreemptionVulnerability bool
 	UplinkAMBRKbps          uint32
 	DownlinkAMBRKbps        uint32
-
-	// SGWC_TEID is the S-GW's S11 TEID for this UE, sent in the header. It
-	// stays 0 only until the MME has obtained it (TS 29.274 §5.5.2); an
-	// additional PDN connection must carry it so the S-GW adds the PDN to
-	// the existing UE context instead of treating the request as a new UE.
-	SGWC_TEID uint32
-
-	// Recovery is the MME's Restart Counter. TS 29.274 Table 7.2.1-1: it is
-	// included when contacting the S-GW for the first time; nil omits it.
-	Recovery *uint8
+	RecoveryRestartCounter  *uint8 // present only when contacting this SGW-C for the first time
 }
 
 // Encode returns the wire bytes for this CSR with the given sequence number.
@@ -63,17 +61,22 @@ func (r *CreateSessionRequest) Encode(seqNum uint32) []byte {
 		EncodeULI(r.ULIPLMN, r.ULITAC, r.ULIECI),   // User Location Information (TAI + ECGI)
 		EncodeAPN(r.APN),
 		EncodePDNType(r.PDNType),
-		EncodePAA(net.IP{0, 0, 0, 0}), // request any IPv4 address
+		encodeRequestedPAA(r.PDNType),
 		EncodeAPNRestriction(APNRestrictionNoRestriction),
 		EncodeAMBR(r.UplinkAMBRKbps, r.DownlinkAMBRKbps),
 		EncodeSelectionMode(SelectionModeMS),
 		bearerCtx,
 	}
+	if r.PDNType == PDNTypeIPv4v6 {
+		// Dual Address Bearer Flag (TS 29.274 §8.12) advertises that this
+		// node supports a bearer carrying both IPv4 and IPv6.
+		ies = append(ies, IE{Type: IETypeIndication, Instance: 0, Value: []byte{0x80, 0, 0, 0, 0, 0, 0, 0}})
+	}
+	if r.RecoveryRestartCounter != nil {
+		ies = append(ies, EncodeRecovery(*r.RecoveryRestartCounter))
+	}
 	if len(r.PCO) > 0 {
 		ies = append(ies, EncodePCO(r.PCO))
-	}
-	if r.Recovery != nil {
-		ies = append(ies, EncodeRecovery(*r.Recovery))
 	}
 
 	msg := &Message{
@@ -87,26 +90,38 @@ func (r *CreateSessionRequest) Encode(seqNum uint32) []byte {
 
 // CreateSessionResponse holds the decoded fields from a GTPv2-C Create Session Response.
 type CreateSessionResponse struct {
-	Cause          uint8
-	SGWC_TEID      uint32
-	SGWC_IP        net.IP
-	PGWC_TEID      uint32
-	PGWC_IP        net.IP
-	SGWU_TEID      uint32
-	SGWU_IP        net.IP
-	PGWU_TEID      uint32
-	PGWU_IP        net.IP
-	UEIPv4         net.IP
-	PDNType        uint8 // network-selected type from PAA
-	EBI            uint8
-	PCO            []byte
-	APNRestriction uint8
-	AMBRUplink     uint32
-	AMBRDownlink   uint32
+	// The following fields describe the exact local S11 transaction envelope.
+	// They are populated by the S11 client after decoding (or on a local
+	// timeout) and are not GTPv2 information elements.
+	Peer               string
+	SeqNum             uint32
+	RequestedSGWCTEID  uint32
+	ExpectedMMES11TEID uint32
+	ResponseHeaderTEID uint32
+	Cause              uint8
+	SGWC_TEID          uint32
+	SGWC_IP            net.IP
+	PGWC_TEID          uint32
+	PGWC_IP            net.IP
+	SGWU_TEID          uint32
+	SGWU_IP            net.IP
+	PGWU_TEID          uint32
+	PGWU_IP            net.IP
+	UEIPv4             net.IP
+	UEIPv6             net.IP
+	IPv6PrefixLength   uint8
+	PDNType            uint8 // network-selected type from PAA
+	EBI                uint8
+	PCO                []byte
+	APNRestriction     uint8
+	AMBRUplink         uint32
+	AMBRDownlink       uint32
 }
 
 // DecodeCreateSessionResponse decodes a CSRsp message. Returns an error if the
-// message type is wrong or required IEs are missing/malformed.
+// message type is wrong or required IEs are missing/malformed. An accepted
+// response may return partial metadata with its error so the transaction owner
+// can delete the allocated SGW session without activating the invalid bearer.
 func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 	if m.Type != MsgCreateSessionResponse {
 		return nil, fmt.Errorf("gtpv2: expected CSRsp (33), got %d", m.Type)
@@ -142,14 +157,16 @@ func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 		}
 	}
 
-	// PAA → UE IPv4
+	// An accepted PDN session must carry a complete address allocation.
 	paaIE := FindIE(m.IEs, IETypePAA, 0)
-	if paaIE != nil {
-		if len(paaIE.Value) > 0 {
-			resp.PDNType = paaIE.Value[0] & 0x07
-		}
-		resp.UEIPv4, _ = DecodePAA(paaIE)
+	address, err := DecodePAAAddress(paaIE)
+	if err != nil {
+		return resp, fmt.Errorf("gtpv2: CSRsp PAA decode: %w", err)
 	}
+	resp.PDNType = address.PDNType
+	resp.UEIPv4 = address.UEIPv4
+	resp.UEIPv6 = address.UEIPv6
+	resp.IPv6PrefixLength = address.IPv6PrefixLength
 
 	if apnRestrictionIE := FindIE(m.IEs, IETypeAPNRestriction, 0); apnRestrictionIE != nil && len(apnRestrictionIE.Value) >= 1 {
 		resp.APNRestriction = apnRestrictionIE.Value[0]
@@ -169,20 +186,20 @@ func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 	// Bearer Context (instance 0) contains SGW S1-U F-TEID and EBI
 	bcIE := FindIE(m.IEs, IETypeBearerContext, 0)
 	if bcIE == nil {
-		return nil, fmt.Errorf("gtpv2: CSRsp missing Bearer Context IE")
+		return resp, fmt.Errorf("gtpv2: CSRsp missing Bearer Context IE")
 	}
 	bcIEs, err := FindGroupedIEs(bcIE)
 	if err != nil {
-		return nil, fmt.Errorf("gtpv2: CSRsp Bearer Context decode: %w", err)
+		return resp, fmt.Errorf("gtpv2: CSRsp Bearer Context decode: %w", err)
 	}
 
 	ebiIE := FindIE(bcIEs, IETypeEBI, 0)
 	ebi, e := DecodeEBI(ebiIE)
 	if e != nil {
-		return nil, fmt.Errorf("gtpv2: CSRsp missing Bearer Context EBI: %w", e)
+		return resp, fmt.Errorf("gtpv2: CSRsp missing Bearer Context EBI: %w", e)
 	}
 	if ebi == 0 {
-		return nil, fmt.Errorf("gtpv2: CSRsp invalid Bearer Context EBI 0")
+		return resp, fmt.Errorf("gtpv2: CSRsp invalid Bearer Context EBI 0")
 	}
 	resp.EBI = ebi
 

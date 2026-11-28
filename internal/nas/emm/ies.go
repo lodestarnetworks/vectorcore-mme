@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import (
@@ -95,8 +97,9 @@ func DecodeMSIdentityTMSI(v []byte) (uint32, error) {
 
 // EPSNetworkFeatureSupport represents TS 24.301 §9.9.3.12A.
 type EPSNetworkFeatureSupport struct {
-	IMSVoiceOverPSSessionInS1Mode bool
-	RestrictDCNR                  bool // Restrict use of dual connectivity with NR (octet 4 bit 6)
+	IMSVoiceOverPSSessionInS1Mode   bool
+	EmergencyBearerServicesInS1Mode bool // EMC BS (octet 3 bit 2)
+	RestrictDCNR                    bool // Restrict use of dual connectivity with NR (octet 4 bit 6)
 }
 
 // EncodeEPSNetworkFeatureSupport encodes IEI 0x64. Octet 3 bit 1 carries IMS
@@ -108,6 +111,9 @@ func EncodeEPSNetworkFeatureSupport(s EPSNetworkFeatureSupport) []byte {
 	octet3 := byte(0)
 	if s.IMSVoiceOverPSSessionInS1Mode {
 		octet3 |= 0x01
+	}
+	if s.EmergencyBearerServicesInS1Mode {
+		octet3 |= 0x02
 	}
 	if !s.RestrictDCNR {
 		return []byte{0x64, 0x01, octet3}
@@ -163,10 +169,11 @@ func EPSMobileIdentityIMSI(imsi string) []byte {
 
 // UENetworkCapability represents UE security capabilities.
 type UENetworkCapability struct {
-	EIA  [8]bool // EPS integrity algorithms 0-7
-	EEA  [8]bool // EPS encryption algorithms 0-7
-	LPP  bool    // LTE Positioning Protocol support (TS 24.301 §9.9.3.34, octet 7 bit 4)
-	DCNR bool    // Dual connectivity with NR supported (TS 24.301 §9.9.3.34, octet 9 bit 5)
+	EIA             [8]bool // EPS integrity algorithms 0-7
+	EEA             [8]bool // EPS encryption algorithms 0-7
+	LCSNotification bool    // LCS notification mechanism support (TS 24.301 §9.9.3.34, octet 7 bit 3)
+	LPP             bool    // LTE Positioning Protocol support (TS 24.301 §9.9.3.34, octet 7 bit 4)
+	DCNR            bool    // Dual connectivity with NR supported (TS 24.301 §9.9.3.34, octet 9 bit 5)
 }
 
 // DecodeUENetworkCapability decodes UE network capability IE. Octets beyond
@@ -183,7 +190,8 @@ func DecodeUENetworkCapability(data []byte) (UENetworkCapability, error) {
 		cap.EIA[i] = (data[1]>>(7-i))&1 == 1
 	}
 	if len(data) >= 5 {
-		cap.LPP = data[4]&0x08 != 0 // octet 7 bit 4
+		cap.LCSNotification = data[4]&0x04 != 0 // octet 7 bit 3
+		cap.LPP = data[4]&0x08 != 0             // octet 7 bit 4
 	}
 	if len(data) >= 7 {
 		cap.DCNR = data[6]&0x10 != 0 // octet 9 bit 5

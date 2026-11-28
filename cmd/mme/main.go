@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package main
 
 import (
@@ -8,7 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +45,7 @@ import (
 func main() {
 	cfgPath := flag.String("c", "config/mme.yaml", "path to config file")
 	showVersion := flag.Bool("v", false, "print version information and exit")
+	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
 	debugConsole := flag.Bool("d", false, "enable debug logging on the console")
 	flag.Parse()
 
@@ -56,6 +59,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
+	if err := validateMME21FeatureSet(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "release feature gate error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := validateRuntimeCompatibility(cfg.Database, binaryUsesCGO()); err != nil {
+		fmt.Fprintf(os.Stderr, "runtime compatibility error: %v\n", err)
+		os.Exit(1)
+	}
+	if *checkConfig {
+		// Validate the non-consuming, build-pinned drain policy before systemd
+		// runs the destructive ExecStartPre drain. Proof claim and database
+		// reconciliation remain startup-only operations below.
+		if _, _, err := requiredS11DrainAttestationPolicy(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "S11 drain attestation policy error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("configuration valid: %s\n", *cfgPath)
+		return
+	}
 
 	log := buildLogger(cfg.Logging, *debugConsole)
 	defer func() { _ = log.Sync() }()
@@ -63,16 +85,34 @@ func main() {
 	fmt.Println("Starting VectorCore-MME")
 	log.Info("VectorCore MME starting",
 		zap.String("version", buildinfo.Version),
-		zap.String("origin_host", cfg.Diameter.OriginHost),
-		zap.String("origin_realm", cfg.Diameter.OriginRealm))
-	warnDeprecatedNFOrigin(*cfg, log)
+		zap.String("origin_host", cfg.NF.OriginHost),
+		zap.String("origin_realm", cfg.NF.OriginRealm))
 	log.Info("nas feature configuration",
-		zap.Bool("ims_voice_over_ps", cfg.NAS.EPSNetworkFeatureSupport.IMSVoiceOverPS))
-
+		zap.Bool("ims_voice_over_ps", cfg.NAS.EPSNetworkFeatureSupport.IMSVoiceOverPS),
+		zap.Int("local_emergency_number_count", len(cfg.NAS.EmergencyNumberList)),
+		zap.String("emergency_number_list_ie_hex", fmt.Sprintf("%x", cfg.NAS.EncodedEmergencyNumberList)))
 	restartEpoch := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
 	store, err := buildRepository(cfg.Database, log, restartEpoch)
 	if err != nil {
 		log.Fatal("database init failed", zap.Error(err))
+	}
+	// A production build can require a fresh, one-shot proof that the offline
+	// drain guard owned this exact S11 endpoint and observed this exact SGW
+	// inventory stably empty. Retire all proof-covered recovery state before
+	// advancing the restart counter or opening any listener.
+	if _, err := consumeRequiredS11DrainAttestation(context.Background(), cfg, store, log); err != nil {
+		log.Fatal("s11: required offline drain attestation rejected", zap.Error(err))
+	}
+	if cfg.S11.RecoveryRestartCounterFile != "" {
+		counter, err := s11client.AdvanceRecoveryRestartCounter(
+			cfg.S11.RecoveryRestartCounterFile,
+			cfg.S11.RecoveryRestartCounter,
+		)
+		if err != nil {
+			log.Fatal("s11: durable recovery counter advance failed", zap.Error(err))
+		}
+		cfg.S11.RecoveryRestartCounter = counter
+		log.Info("s11: durable recovery counter advanced", zap.Uint8("recovery_restart_counter", counter))
 	}
 
 	if databaseMode(cfg.Database) == "memory" {
@@ -92,7 +132,7 @@ func main() {
 	errCh := make(chan error, 4)
 
 	// S6a Diameter client (connects to HSS)
-	s6aHandlers := s6a.NewHandlers(cfg.S6a, cfg.Diameter, ueManager, nil, log)
+	s6aHandlers := s6a.NewHandlers(cfg.S6a, cfg.Diameter, cfg.NF, ueManager, nil, log)
 	s6aHandlers.SetS13Enabled(cfg.S13.Enabled)
 	s6aHandlers.SetS13Config(cfg.S13)
 	s6aHandlers.SetSGdEnabled(cfg.SGd.Enabled)
@@ -118,7 +158,6 @@ func main() {
 	var s6aClient s1ap.S6aClient = s6aHandlers
 
 	// S11 GTPv2-C client (connects to S-GW)
-	initS11Restart(cfg, store, log)
 	c, err := s11client.NewClient(cfg.S11, log)
 	if err != nil {
 		log.Fatal("s11: init failed", zap.Error(err))
@@ -153,7 +192,6 @@ func main() {
 	gatewaySelector := gateway.NewSelector(*cfg, log)
 	s1apSrv := s1ap.NewServer(cfg.S1AP, cfg.NF, cfg.Security, cfg.S10, cfg.NAS, cfg.EMMTimers, cfg.Paging, cfg.Operator, store, ueManager, enbTracker, s6aClient, s10c, s11c, s11LocalIP, pgwIP, log)
 	s1apSrv.SetRecoveryEpoch(restartEpoch)
-	s1apSrv.SetDiameterIdentity(cfg.Diameter.OriginHost, cfg.Diameter.OriginRealm)
 	s1apSrv.SetPersistentRecovery(databaseMode(cfg.Database) != "memory")
 	s1apSrv.SetGatewaySelector(gatewaySelector)
 	s1apSrv.SetSGdConfig(cfg.SGd)
@@ -274,8 +312,8 @@ func main() {
 	var apiSrv *api.Server
 	if cfg.API.Enabled {
 		apiSrv = api.New(cfg.API, cfg.NF, cfg.Operator, store, enbTracker, ueManager, s6aHandlers, log)
-		apiSrv.SetDiameterIdentity(cfg.Diameter.OriginHost, cfg.Diameter.OriginRealm)
 		apiSrv.SetPager(s1apSrv)
+		apiSrv.SetRuntimeInvariantProvider(newRuntimeInvariantProvider(ueManager, s1apSrv, c, s6aHandlers))
 		apiSrv.SetGatewaySelector(gatewaySelector)
 		if vlrMgr != nil {
 			apiSrv.SetVLRStatus(vlrMgr)
@@ -342,26 +380,43 @@ func main() {
 	}
 }
 
-// warnDeprecatedNFOrigin reports a leftover nf.origin_host/nf.origin_realm.
-// Origin-Host and Origin-Realm are Diameter identities and are taken only
-// from the diameter section; the nf values are ignored.
-func warnDeprecatedNFOrigin(cfg config.Config, log *zap.Logger) {
-	nf, d := cfg.NF, cfg.Diameter
-	if nf.LegacyOriginHost == "" && nf.LegacyOriginRealm == "" {
-		return
+// validateMME21FeatureSet makes the emergency .21 safety boundary executable,
+// rather than relying only on the rollout manifest.  SGs TMSI delivery and
+// same-MME GUTI reallocation both require the generalized TAU-Complete/T3450
+// collision semantics introduced by TS 24.301/29.118.  Those optional feature
+// paths are not part of the production .21 qualification and must fail startup
+// until the full owner matrix is promoted in a later release.
+func validateMME21FeatureSet(cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("nil configuration")
 	}
-	fields := []zap.Field{
-		zap.String("nf_origin_host", nf.LegacyOriginHost),
-		zap.String("nf_origin_realm", nf.LegacyOriginRealm),
-		zap.String("diameter_origin_host", d.OriginHost),
-		zap.String("diameter_origin_realm", d.OriginRealm),
+	if cfg.SGs.Enabled {
+		return errors.New("sgs.enabled=true is unsupported by the .21 lifetime-safety release; keep SGs disabled")
 	}
-	if (nf.LegacyOriginHost != "" && nf.LegacyOriginHost != d.OriginHost) ||
-		(nf.LegacyOriginRealm != "" && nf.LegacyOriginRealm != d.OriginRealm) {
-		log.Warn("config: nf.origin_host/nf.origin_realm are deprecated and ignored, and differ from diameter.origin_host/diameter.origin_realm; the diameter values are used. Remove them from nf", fields...)
-		return
+	if cfg.Operator.TAU.ReallocateGUTI {
+		return errors.New("operator.tau.reallocate_guti=true is unsupported by the .21 lifetime-safety release; keep same-MME GUTI reallocation disabled")
 	}
-	log.Warn("config: nf.origin_host/nf.origin_realm are deprecated and ignored; the diameter values are used. Remove them from nf", fields...)
+	return nil
+}
+
+func binaryUsesCGO() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "CGO_ENABLED" {
+			return setting.Value == "1"
+		}
+	}
+	return false
+}
+
+func validateRuntimeCompatibility(database config.DatabaseConfig, cgoEnabled bool) error {
+	if databaseMode(database) != "memory" && !cgoEnabled {
+		return errors.New("persistent SQLite mode requires a CGO-enabled MME binary")
+	}
+	return nil
 }
 
 func buildLogger(cfg config.LoggingConfig, debugConsole bool) *zap.Logger {
@@ -416,78 +471,6 @@ func openDB(cfg config.DatabaseConfig) (*gorm.DB, error) {
 	}
 
 	return db, nil
-}
-
-// initS11Restart sets this run's GTPv2-C Restart Counter in cfg.S11 and
-// seeds the S11 TEID allocator, so that after an MME restart neither the
-// S-GW nor recovered UE contexts see a TEID reused (TS 29.274 §4.1,
-// TS 23.007 §18).
-func initS11Restart(cfg *config.Config, store repository.Repository, log *zap.Logger) {
-	memoryMode := databaseMode(cfg.Database) == "memory"
-
-	// Memory mode uses the configured counter as is. Persistent mode keeps
-	// it in the database so it stays the same across restarts.
-	counter := cfg.S11.RecoveryRestartCounter
-	if st, ok := store.(mmeStateStore); ok && !memoryMode {
-		c, err := s11client.LoadRestartCounter(dbCounterStore{db: st}, counter)
-		if err != nil {
-			log.Warn("s11: restart counter not read from or saved to the database; using the configured value",
-				zap.Error(err))
-		}
-		counter = c
-	}
-	cfg.S11.RecoveryRestartCounter = counter
-
-	var maxTEID uint32
-	if !memoryMode {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		sessions, err := store.ListSessionRecoveryRecords(ctx, "")
-		cancel()
-		if err != nil {
-			log.Warn("s11: could not read recovered S11 TEIDs; seeding TEIDs randomly", zap.Error(err))
-		}
-		for _, sess := range sessions {
-			if sess.MMES11TEID > maxTEID {
-				maxTEID = sess.MMES11TEID
-			}
-		}
-	}
-	firstTEID := s11client.InitialTEID(maxTEID)
-	s11client.SeedTEID(firstTEID)
-
-	log.Info("s11: restart state",
-		zap.Uint8("restart_counter", counter),
-		zap.Bool("counter_from_database", !memoryMode),
-		zap.Uint32("max_recovered_teid", maxTEID),
-		zap.Uint32("first_teid", firstTEID))
-}
-
-// mmeStateStore is the part of the SQLite store that keeps MME state.
-type mmeStateStore interface {
-	GetMMEState(ctx context.Context, key string) (string, error)
-	SetMMEState(ctx context.Context, key, value string) error
-}
-
-// dbCounterStore keeps the Restart Counter in the mme_state table.
-type dbCounterStore struct{ db mmeStateStore }
-
-func (d dbCounterStore) LoadCounter() (uint8, bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	v, err := d.db.GetMMEState(ctx, models.MMEStateGTPCRestartCounter)
-	if errors.Is(err, repository.ErrNotFound) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	return s11client.ParseCounter(v)
-}
-
-func (d dbCounterStore) SaveCounter(v uint8) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return d.db.SetMMEState(ctx, models.MMEStateGTPCRestartCounter, strconv.Itoa(int(v)))
 }
 
 func buildRepository(cfg config.DatabaseConfig, log *zap.Logger, restartEpoch string) (repository.Repository, error) {

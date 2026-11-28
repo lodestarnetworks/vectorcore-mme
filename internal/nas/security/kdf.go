@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package security
 
 import (
@@ -109,9 +111,10 @@ func DeriveNH(kasme, syncInput []byte) ([]byte, error) {
 	if len(kasme) != 32 || len(syncInput) != 32 {
 		return nil, errors.New("security: DeriveNH: inputs must be 32 bytes")
 	}
-	// S = FC=0x13 || P0(syncInput, 32 bytes) || L0(0x00 0x20)
+	// TS 33.401 A.4: S = FC=0x12 || P0(syncInput, 32 bytes) || L0(0x00 0x20).
+	// FC=0x13 belongs to the separate KeNB* derivation in Annex A.5.
 	s := make([]byte, 1+32+2)
-	s[0] = 0x13
+	s[0] = 0x12
 	copy(s[1:33], syncInput)
 	s[33] = 0x00
 	s[34] = 0x20

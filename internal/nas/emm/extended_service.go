@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import (
@@ -13,12 +15,16 @@ const (
 	// service type a UE sends in response to being paged for CS Fallback
 	// (TS 24.301 §9.9.3.27 table 9.9.3.27.1, value 1).
 	ServiceTypeMobileTerminatingCSFallback uint8 = 1
+	// ServiceTypeMobileOriginatingCSFallbackEmergency is the Extended Service
+	// Request service type for an emergency call attempted through CS fallback.
+	ServiceTypeMobileOriginatingCSFallbackEmergency uint8 = 2
 )
 
 // ExtendedServiceRequest holds the decoded fields of a plain NAS Extended
 // Service Request message body (after the 2-byte NAS header).
 type ExtendedServiceRequest struct {
 	NASKeySetIdentifier uint8
+	NASKeySetTSC        uint8
 	ServiceType         uint8
 	MobileIdentity      []byte
 	IdentityType        uint8
@@ -35,6 +41,7 @@ func DecodeExtendedServiceRequest(data []byte) (*ExtendedServiceRequest, error) 
 
 	out := &ExtendedServiceRequest{
 		NASKeySetIdentifier: (data[0] >> 4) & 0x07,
+		NASKeySetTSC:        (data[0] >> 7) & 0x01,
 		ServiceType:         data[0] & 0x0F,
 	}
 

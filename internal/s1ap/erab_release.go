@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -38,16 +40,19 @@ func (s *Server) SendERABReleaseRequestTracked(mmeUEID uint32, items []ERABRelea
 	if len(items) == 0 {
 		return fmt.Errorf("s1ap: E-RAB Release Request requires at least one item")
 	}
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "erab-release-egress", func(candidate *uecontext.Context) bool {
+		return hasActiveS1BindingLocked(candidate)
+	})
 	if !ok {
-		return fmt.Errorf("s1ap: UE %d not found", mmeUEID)
+		return fmt.Errorf("s1ap: UE %d has no live S1 operation owner", mmeUEID)
 	}
+	defer release()
 	ue.Lock()
 	enbAddr := ue.ENBGlobalID
+	associationEpoch := ue.S1AssociationEpoch
 	enbS1APID := ue.ENBS1APID
-	bindingGeneration := ue.S1BindingGeneration
 	ue.Unlock()
-	if enbAddr == "" || enbS1APID == 0 {
+	if enbAddr == "" {
 		return fmt.Errorf("s1ap: UE %d has no active S1 binding", mmeUEID)
 	}
 	if transactionID != "" {
@@ -65,7 +70,7 @@ func (s *Server) SendERABReleaseRequestTracked(mmeUEID uint32, items []ERABRelea
 		}
 		return err
 	}
-	if err := s.sendToAddr(enbAddr, msg); err != nil {
+	if err := s.sendToAssociationConfirmed(enbAddr, associationEpoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
 		if transactionID != "" {
 			s.unregisterPendingERABProcedure(ue, transactionID)
 		}
@@ -237,10 +242,11 @@ func (s *Server) handleERABReleaseComplete(remoteAddr string, p *pdu.PDU, raw []
 			zap.String("raw_s1ap_hex", fmt.Sprintf("%x", raw)))
 		return
 	}
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 	received := make(map[uint8]struct{}, len(resp.Released)+len(resp.Failed))
 	for _, ebi := range resp.Released {
 		received[ebi] = struct{}{}
@@ -333,9 +339,11 @@ func (s *Server) completeDedicatedDeleteBearerERABRelease(ue *uecontext.Context,
 			proc.State = "release-missing"
 		}
 	}
+	final := s.publishFinalDeleteBearerResponse(tx, outcome.Cause, deleteEBIsFromTx(tx, 0))
+	stopNetworkBearerOverallTimerLocked(ue, txKey, tx)
 	delete(ue.PendingERABProcedures, proc.TransactionID)
 	delete(ue.PendingBearerTransactions, txKey)
-	go s.sendDeleteBearerResponse(tx.PeerAddress, tx.LocalTEID, tx.SequenceNum, outcome.Cause, deleteEBIsFromTx(tx, 0))
+	go s.sendPublishedDeleteBearerResponse(final)
 	log.Info("s1ap: Delete Bearer completed after E-RAB Release Response",
 		zap.String("transaction_id", tx.ID),
 		zap.Uint8s("released_ebis", outcome.ReleasedEBI),

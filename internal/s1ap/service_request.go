@@ -1,6 +1,9 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -10,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/vectorcore/mme/internal/asn1/aper"
 	"github.com/vectorcore/mme/internal/gtpv2"
 	"github.com/vectorcore/mme/internal/metrics"
 	"github.com/vectorcore/mme/internal/models"
@@ -17,6 +21,7 @@ import (
 	"github.com/vectorcore/mme/internal/nas/emm"
 	"github.com/vectorcore/mme/internal/nas/security"
 	"github.com/vectorcore/mme/internal/s1ap/ies"
+	"github.com/vectorcore/mme/internal/s1ap/pdu"
 	"github.com/vectorcore/mme/internal/uecontext"
 )
 
@@ -57,6 +62,7 @@ func (s *Server) handleServiceRequest(
 	tempUE.Lock()
 	enbUEID := tempUE.ENBS1APID
 	enbAddr := tempUE.ENBGlobalID
+	tempAssociationEpoch := tempUE.S1AssociationEpoch
 	tempMmeUEID := tempUE.MMEUES1APID
 	tempUE.Unlock()
 
@@ -81,14 +87,27 @@ func (s *Server) handleServiceRequest(
 			zap.String("stmsi_raw", hex.EncodeToString(stmsiRaw)),
 			zap.Uint8("decoded_mmec", mmec),
 			zap.Uint32("decoded_mtmsi", mtmsi))
-		s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, cause)
-		s.ueManager.Remove(tempUE)
+		if err := s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, tempAssociationEpoch, cause); err != nil {
+			log.Warn("s1ap: temporary Service Reject exact send failed", zap.Error(err))
+		}
+		s.removeUEContext(tempUE)
+		metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "reject").Inc()
+	}
+	rejectMissingContext := func() {
+		log.Warn("s1ap: ServiceRequest rejected after context miss",
+			zap.Uint8("emm_cause", emm.CauseImplicitlyDetached))
+		if err := s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, tempAssociationEpoch, emm.CauseImplicitlyDetached); err != nil {
+			log.Warn("s1ap: missing-context Service Reject exact send failed", zap.Error(err))
+		}
+		// Cause 10 asks the UE to start a fresh attach. Close this temporary S1
+		// binding so that attach necessarily arrives as a new InitialUE message.
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
 		metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "reject").Inc()
 	}
 
 	if !stmsiPresent {
 		log.Warn("s1ap: ServiceRequest: no S-TMSI in Initial UE Message")
-		reject(emm.CauseImplicitlyDetached)
+		rejectMissingContext()
 		return
 	}
 
@@ -121,13 +140,31 @@ func (s *Server) handleServiceRequest(
 			zap.Uint8("mmec", mmec),
 			zap.Uint32("mtmsi", mtmsi),
 			zap.String("mtmsi_hex", fmt.Sprintf("0x%08x", mtmsi)))
-		reject(emm.CauseImplicitlyDetached)
+		rejectMissingContext()
 		return
 	}
+	// Pin the authoritative owner before reading its security context. The
+	// short-MAC check may be relatively expensive, but the operation is bounded;
+	// terminal removal either wins before this point or waits for the verified
+	// InitialUE decision and its exact S1 handoff to finish.
+	operationLifetime, live := s.ueManager.AcquireOperationLifetime(realUE)
+	if !live {
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
+	operationTransferred := false
+	defer func() {
+		if !operationTransferred {
+			operationLifetime.Release()
+		}
+	}()
 	// Snapshot fields under the real UE lock.
 	realUE.Lock()
 	intAlg := realUE.IntAlg
+	encAlg := realUE.EncAlg
+	nasKSI := realUE.NASKSI
 	knasInt := append([]byte(nil), realUE.KNASint...)
+	knasEnc := append([]byte(nil), realUE.KNASenc...)
 	ulCount := uint32(realUE.ULNASCount)
 	defaultEBI := realUE.DefaultEBI
 	sgwUTEID := realUE.SGWU_TEID
@@ -138,11 +175,23 @@ func (s *Server) handleServiceRequest(
 	releaseENBID := realUE.S1ReleaseENBID
 	boundENBUEID := realUE.ENBS1APID
 	boundENBAddr := realUE.ENBGlobalID
+	boundAssociationEpoch := realUE.S1AssociationEpoch
 	bindingGeneration := realUE.S1BindingGeneration
+	bindingState := realUE.S1BindingState
+	obsoleteReleaseCount := len(realUE.ObsoleteS1Releases)
 	realMmeUEID := realUE.MMEUES1APID
 	imsi := realUE.IMSI
 	attachStep := realUE.AttachStep
 	realUE.Unlock()
+	authentication := s1ReplacementAuthenticationSnapshot{
+		Old: s1AccessTuple{
+			Remote: boundENBAddr, AssociationEpoch: boundAssociationEpoch,
+			MMEID: realMmeUEID, ENBID: boundENBUEID,
+			HasMMEID: true, HasENBID: boundENBAddr != "", Generation: bindingGeneration,
+		},
+		NASKSI: nasKSI, IntAlg: intAlg, EncAlg: encAlg,
+		KNASint: append([]byte(nil), knasInt...), KNASenc: append([]byte(nil), knasEnc...),
+	}
 
 	log = log.With(zap.Uint32("mme_ue_id", realMmeUEID))
 	log.Info("s1ap: ServiceRequest lookup result",
@@ -161,7 +210,8 @@ func (s *Server) handleServiceRequest(
 		zap.Uint32("s1_release_enb_ue_id", releaseENBID))
 
 	resumePending := attachStep == uecontext.AttachStepWaitingICSRespSR
-	incomingDifferentBinding := boundENBUEID != enbUEID || boundENBAddr != enbAddr
+	incomingAssociationEpoch := tempAssociationEpoch
+	incomingDifferentBinding := boundENBUEID != enbUEID || boundENBAddr != enbAddr || boundAssociationEpoch != incomingAssociationEpoch
 
 	// Validate UE state.
 	if emmState != emm.StateRegistered && !resumePending {
@@ -170,11 +220,10 @@ func (s *Server) handleServiceRequest(
 		return
 	}
 	if ecmState != emm.ECMIdle && !resumePending && !incomingDifferentBinding {
-		log.Warn("s1ap: ServiceRequest: UE already ECM-Connected on current S1 binding")
-		// The S-TMSI was resolved above, so cause 9 (identity cannot be
-		// derived) is not valid for a same-binding duplicate.
-		reject(emm.CauseNetworkFailure)
-		return
+		// A fresh InitialUE is a distinct logical connection even when an eNB
+		// reuses the same numeric eNB UE ID. Continue through short-MAC
+		// verification, then put the authenticated request behind BBM.
+		log.Info("s1ap: ServiceRequest reused current numeric eNB UE ID; authentication required before collision containment")
 	}
 	if ecmState == emm.ECMConnected && incomingDifferentBinding {
 		log.Info("s1ap: ServiceRequest arrived on different S1 binding",
@@ -195,6 +244,9 @@ func (s *Server) handleServiceRequest(
 	var reconstructedCount uint32
 	if macDetails != nil {
 		reconstructedCount = macDetails.ReconstructedCount
+	}
+	if macDetails == nil || macDetails.KSI != nasKSI {
+		ok = false
 	}
 	if !ok {
 		log.Warn("s1ap: ServiceRequest: short MAC verification failed",
@@ -221,47 +273,125 @@ func (s *Server) handleServiceRequest(
 		zap.String("nas_hex_used_for_mac", serviceRequestMACInputHex(macDetails)),
 		zap.String("computed_short_mac_hex", serviceRequestComputedShortMACHex(macDetails)),
 		zap.String("expected_short_mac_hex", serviceRequestExpectedShortMACHex(macDetails)))
-	// Short-MAC verification binds this return to the retained EPS context; a
-	// bare Initial UE Message must never cancel implicit detach.
+	if s.afterServiceRequestAuthenticated != nil {
+		s.afterServiceRequestAuthenticated(realUE, tempUE, operationLifetime)
+	}
+	if s.containInitialUEBehindDisconnectRABR(realUE, tempUE, log) {
+		return
+	}
+
+	// Every authenticated InitialUE arriving while a different connected S1
+	// tuple is authoritative is a collision, even if the eNB happens to reuse
+	// the same numeric eNB-UE-S1AP-ID. It must enter the exact-terminal BBM
+	// transaction or be contained by releasing only the temporary tuple; the
+	// ordinary path below is for a stable idle owner only.
+	if ecmState == emm.ECMConnected && !resumePending {
+		if s.beginServiceRequestS1Replacement(realUE, tempUE, tai, nasPDU, ulCount, reconstructedCount, authentication, log) {
+			return
+		}
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
+
+	if !s.beginInitialUEOwnerOperation(realUE, operationLifetime) {
+		log.Warn("s1ap: authenticated ServiceRequest contained behind active owner or terminal gate")
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
+	operationTransferred = true
+	defer s.finishInitialUEOwnerOperationWithLifetime(realUE, operationLifetime)
+	if s.afterServiceRequestOwnerAdmitted != nil {
+		s.afterServiceRequestOwnerAdmitted(realUE, tempUE, operationLifetime)
+	}
+
+	// Revalidate every security/identity/state input used above after acquiring
+	// the exclusive InitialUE gate. A Reset, NAS callback, or an earlier resume
+	// which won during short-MAC verification makes this request stale without
+	// consuming UL COUNT or changing either logical S1 tuple.
+	realUE.Lock()
+	stableOwner := operationLifetime.Valid() && realUE.MMEUES1APID == realMmeUEID &&
+		realUE.S1BindingGeneration == bindingGeneration && uint32(realUE.ULNASCount) == ulCount &&
+		realUE.ENBS1APID == boundENBUEID && realUE.ENBGlobalID == boundENBAddr &&
+		realUE.S1AssociationEpoch == boundAssociationEpoch && realUE.NASKSI == nasKSI &&
+		realUE.IntAlg == intAlg && realUE.EncAlg == encAlg &&
+		bytes.Equal(realUE.KNASint, knasInt) && bytes.Equal(realUE.KNASenc, knasEnc) &&
+		!realUE.S1ResetPending && !realUE.S1TerminalRemovalPending &&
+		realUE.EMMState == emmState && realUE.ECMState == ecmState && realUE.AttachStep == attachStep &&
+		realUE.DefaultEBI == defaultEBI && realUE.SGWU_TEID == sgwUTEID &&
+		realUE.S1ReleasePending == releasePending && realUE.S1ReleaseENBID == releaseENBID &&
+		realUE.S1BindingState == bindingState && len(realUE.ObsoleteS1Releases) == obsoleteReleaseCount
+	if !resumePending {
+		stableOwner = stableOwner && ecmState == emm.ECMIdle && !releasePending &&
+			bindingState == uecontext.S1BindingReleased && obsoleteReleaseCount == 0
+	}
+	realUE.Unlock()
+	if !stableOwner {
+		log.Warn("s1ap: authenticated ServiceRequest owner changed before atomic S1 transfer")
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
+	// Short-MAC verification plus the exclusive owner gate binds this return to
+	// the retained EPS context; a bare Initial UE Message never refreshes reachability.
 	s.refreshReachability(realUE, "service-request-short-mac")
 
 	if resumePending {
 		realUE.Lock()
 		currentENBUEID := realUE.ENBS1APID
 		currentENBAddr := realUE.ENBGlobalID
+		currentAssociationEpoch := realUE.S1AssociationEpoch
 		currentGeneration := realUE.S1BindingGeneration
 		realUE.Unlock()
-		s.ueManager.Remove(tempUE)
-		if currentENBUEID != enbUEID || currentENBAddr != enbAddr {
+		if currentENBUEID != enbUEID || currentENBAddr != enbAddr || currentAssociationEpoch != incomingAssociationEpoch {
 			log.Warn("s1ap: ServiceRequest ignored; another binding resume is already in progress",
 				zap.Uint32("winning_enb_ue_id", currentENBUEID),
 				zap.String("winning_remote", currentENBAddr),
 				zap.Uint64("winning_binding_generation", currentGeneration))
-			s.sendServiceReject(realMmeUEID, enbUEID, enbAddr, emm.CauseNetworkFailure)
+			s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
 			metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "reject").Inc()
 			return
 		}
+		s.removeUEContext(tempUE)
 		log.Info("s1ap: duplicate ServiceRequest ignored; ICS resume already pending",
 			zap.Uint64("binding_generation", currentGeneration))
 		return
 	}
 
 	// Transfer S1AP context from tempUE to the real UE.
+	unlockTuple, tupleErr := s.lockS1TupleMutation(realUE, enbAddr, incomingAssociationEpoch, enbUEID)
+	if tupleErr != nil {
+		log.Warn("s1ap: authenticated ServiceRequest tuple publication blocked by exact Reset reservation", zap.Error(tupleErr))
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, tempAssociationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
 	realUE.Lock()
 	realUE.StopTimer(uecontext.TimerT3413)
 	oldENBUEID := realUE.ENBS1APID
 	oldENBAddr := realUE.ENBGlobalID
 	oldBindingGeneration := realUE.S1BindingGeneration
-	obsoleteRelease := oldENBUEID != 0 && oldENBAddr != "" &&
-		(oldENBUEID != enbUEID || oldENBAddr != enbAddr)
+	oldAssociationEpoch := realUE.S1AssociationEpoch
+	bindingReplaced := realUE.S1BindingState == uecontext.S1BindingActive && oldENBAddr != "" &&
+		(oldENBUEID != enbUEID || oldENBAddr != enbAddr || oldAssociationEpoch != incomingAssociationEpoch)
+	// Legacy/restored contexts can have no association epoch. If an older
+	// Release Command is already outstanding, an equal zero epoch does not
+	// prove the new Initial UE message uses that same SCTP association. Keep
+	// the existing Release Complete debounce authoritative in that case.
+	legacyReleaseBarrier := releasePending && (oldAssociationEpoch == 0 || incomingAssociationEpoch == 0)
+	// A new InitialUE on the same SCTP association already identifies the
+	// replacement logical S1 connection.  Releasing the old eNB UE ID on that
+	// association before sending the replacement ICS can make an eNB discard
+	// the shared MME UE ID and reject the ICS as unknown.  Only a replacement
+	// on a different association needs an explicit old-binding release.
+	obsoleteRelease := bindingReplaced && !legacyReleaseBarrier &&
+		(oldENBAddr != enbAddr || oldAssociationEpoch != incomingAssociationEpoch)
 	if obsoleteRelease {
 		// A UE that reconnects faster than the eNB acknowledges a release can
 		// leave more than one superseded binding outstanding at once; each is
 		// tracked and retired independently as its own Release Complete arrives.
-		realUE.AddObsoleteS1Release(&uecontext.ObsoleteS1BindingRelease{
+		s.addObsoleteS1ReleaseLocked(realUE, &uecontext.ObsoleteS1BindingRelease{
 			MMEUES1APID:       realUE.MMEUES1APID,
 			ENBS1APID:         oldENBUEID,
 			ENBAddr:           oldENBAddr,
+			AssociationEpoch:  oldAssociationEpoch,
 			BindingGeneration: oldBindingGeneration,
 			CleanupGeneration: oldBindingGeneration + 1,
 			Deadline:          time.Now().Add(30 * time.Second),
@@ -271,14 +401,17 @@ func (s *Server) handleServiceRequest(
 	// to increment the paging-success metric, then clears it.
 	realUE.ENBS1APID = enbUEID
 	realUE.ENBGlobalID = enbAddr
+	realUE.S1AssociationEpoch = incomingAssociationEpoch
 	realUE.S1BindingGeneration++
 	realUE.S1BindingState = uecontext.S1BindingActive
-	if obsoleteRelease {
+	realUE.SetECMState(emm.ECMConnected)
+	if bindingReplaced && !legacyReleaseBarrier {
 		// A release that belongs to the superseded access context must not
 		// delay or mutate this authenticated replacement binding.
 		realUE.S1ReleasePending = false
 		realUE.S1ReleaseENBID = 0
 		realUE.S1ReleaseENBAddr = ""
+		realUE.S1ReleaseAssociationEpoch = 0
 		realUE.S1ReleaseGeneration = 0
 	}
 	if tai != nil {
@@ -292,8 +425,13 @@ func (s *Server) handleServiceRequest(
 		if err := s.createASSecuritySnapshotLocked(realUE, "service_request"); err != nil {
 			realUE.AttachStep = uecontext.AttachStepNone
 			realUE.Unlock()
+			unlockTuple()
 			log.Warn("s1ap: Service Request AS security snapshot failed", zap.Error(err))
-			s.sendServiceReject(realMmeUEID, enbUEID, enbAddr, emm.CauseNetworkFailure)
+			s.removeUEContext(tempUE)
+			if failErr := s.sendServiceRejectAndResolveDDN(realUE, realMmeUEID, enbUEID, enbAddr,
+				incomingAssociationEpoch, emm.CauseNetworkFailure, "service_request_as_security_failed"); failErr != nil {
+				log.Warn("s1ap: Service Request fail-closed reject/release failed", zap.Error(failErr))
+			}
 			metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "reject").Inc()
 			return
 		}
@@ -303,6 +441,7 @@ func (s *Server) handleServiceRequest(
 	}
 	newBindingGeneration := realUE.S1BindingGeneration
 	realUE.Unlock()
+	unlockTuple()
 	s.noteDDNServiceRequest(realUE, enbUEID, newBindingGeneration)
 	if obsoleteRelease {
 		log.Info("s1ap: authenticated S1 binding replacement reserved",
@@ -310,21 +449,31 @@ func (s *Server) handleServiceRequest(
 			zap.String("old_remote", oldENBAddr), zap.String("new_remote", enbAddr),
 			zap.Uint64("old_binding_generation", oldBindingGeneration),
 			zap.Uint64("new_binding_generation", newBindingGeneration))
-		s.sendUEContextReleaseCommand(oldENBAddr, realMmeUEID, oldENBUEID)
-		s.scheduleObsoleteS1BindingCleanup(realUE, oldBindingGeneration)
+		if err := s.sendUEContextReleaseCommandConfirmed(oldENBAddr, oldAssociationEpoch, realMmeUEID, oldENBUEID, s1ReplacementSCTPWriteTimeout); err != nil {
+			log.Warn("s1ap: authenticated exact old-binding Release Command failed",
+				zap.Uint64("old_association_epoch", oldAssociationEpoch), zap.Error(err))
+		} else {
+			s.scheduleObsoleteS1BindingCleanup(realUE, oldBindingGeneration)
+		}
+		releasePending = false
+	} else if bindingReplaced && !legacyReleaseBarrier {
+		log.Info("s1ap: authenticated same-association S1 binding replacement reserved without old release",
+			zap.Uint32("old_enb_ue_id", oldENBUEID), zap.Uint32("new_enb_ue_id", enbUEID),
+			zap.String("remote", enbAddr),
+			zap.Uint64("old_binding_generation", oldBindingGeneration),
+			zap.Uint64("new_binding_generation", newBindingGeneration),
+			zap.String("action", "old-binding-release-suppressed-same-association"))
 		releasePending = false
 	}
 
 	// Remove the temporary UE — its only purpose was to carry the S1AP IDs.
-	s.ueManager.Remove(tempUE)
+	s.removeUEContext(tempUE)
 	if resumeErr != nil {
 		log.Warn("s1ap: Service Request rejected due to incomplete retained bearer policy", zap.Error(resumeErr))
-		realUE.Lock()
-		realUE.SetEMMState(emm.StateRegistered)
-		realUE.SetECMState(emm.ECMIdle)
-		realUE.AttachStep = uecontext.AttachStepNone
-		realUE.Unlock()
-		s.sendServiceReject(realMmeUEID, enbUEID, enbAddr, emm.CauseNetworkFailure)
+		if failErr := s.sendServiceRejectAndResolveDDN(realUE, realMmeUEID, enbUEID, enbAddr,
+			incomingAssociationEpoch, emm.CauseNetworkFailure, "service_request_resume_policy_rejected"); failErr != nil {
+			log.Warn("s1ap: Service Request fail-closed reject/release failed", zap.Error(failErr))
+		}
 		metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "reject").Inc()
 		return
 	}
@@ -372,6 +521,7 @@ func (s *Server) handleInitialUEExtendedServiceRequest(
 	tempUE.Lock()
 	enbUEID := tempUE.ENBS1APID
 	enbAddr := tempUE.ENBGlobalID
+	associationEpoch := tempUE.S1AssociationEpoch
 	tempMmeUEID := tempUE.MMEUES1APID
 	tempUE.Unlock()
 
@@ -386,8 +536,19 @@ func (s *Server) handleInitialUEExtendedServiceRequest(
 		log.Warn("s1ap: Extended Service Request rejected",
 			zap.Uint8("emm_cause", cause),
 			zap.String("nas_hex", hex.EncodeToString(nasPDU)))
-		s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, cause)
-		s.ueManager.Remove(tempUE)
+		if err := s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, associationEpoch, cause); err != nil {
+			log.Warn("s1ap: temporary Extended Service Reject exact send failed", zap.Error(err))
+		}
+		s.removeUEContext(tempUE)
+		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "reject").Inc()
+	}
+	rejectMissingContext := func() {
+		log.Warn("s1ap: Extended Service Request rejected after context miss",
+			zap.Uint8("emm_cause", emm.CauseImplicitlyDetached))
+		if err := s.sendServiceReject(tempMmeUEID, enbUEID, enbAddr, associationEpoch, emm.CauseImplicitlyDetached); err != nil {
+			log.Warn("s1ap: missing-context Extended Service Reject exact send failed", zap.Error(err))
+		}
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, associationEpoch, tempMmeUEID, enbUEID)
 		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "reject").Inc()
 	}
 
@@ -438,16 +599,118 @@ func (s *Server) handleInitialUEExtendedServiceRequest(
 		log.Warn("s1ap: Extended Service Request: GUTI not found",
 			zap.String("lookup_result", "miss"),
 			zap.String("lookup_guti", gutiStr))
-		reject(emm.CauseImplicitlyDetached)
+		rejectMissingContext()
+		return
+	}
+
+	secHdr, _, _ := emm.DecodeSecurityHeader(nasPDU)
+	if secHdr != emm.SecurityHeaderIntegrityProtected {
+		log.Warn("s1ap: Extended Service Request for live context is not integrity protected")
+		s.removeUEContext(tempUE)
+		return
+	}
+	{
+		realUE.Lock()
+		intAlg := realUE.IntAlg
+		encAlg := realUE.EncAlg
+		knasInt := append([]byte(nil), realUE.KNASint...)
+		knasEnc := append([]byte(nil), realUE.KNASenc...)
+		storedCount := uint32(realUE.ULNASCount)
+		nasKSI := realUE.NASKSI
+		registeredMMEID := realUE.MMEUES1APID
+		registeredIMSI := realUE.IMSI
+		realUE.Unlock()
+		count, _, countErr := reconstructFullULNASCount(nasPDU, storedCount)
+		if intAlg == security.AlgIDEIA0 || nasKSI > 6 || req.NASKeySetTSC != 0 ||
+			req.NASKeySetIdentifier != nasKSI || countErr != nil || count <= storedCount {
+			log.Warn("s1ap: Extended Service Request security context mismatch")
+			s.removeUEContext(tempUE)
+			return
+		}
+		verified, verifyErr := nas.Decode(nasPDU, intAlg, encAlg, knasInt, knasEnc, count)
+		if verifyErr != nil || verified.PD != emm.PDEPSMobilityMgmt || verified.MsgType != emm.MsgExtendedServiceRequest {
+			log.Warn("s1ap: Extended Service Request integrity verification failed", zap.Error(verifyErr))
+			s.removeUEContext(tempUE)
+			return
+		}
+		verifiedReq, decodeErr := emm.DecodeExtendedServiceRequest(verified.Inner)
+		if decodeErr != nil || verifiedReq.NASKeySetTSC != 0 || verifiedReq.NASKeySetIdentifier != nasKSI {
+			log.Warn("s1ap: Extended Service Request verified body mismatch", zap.Error(decodeErr))
+			s.removeUEContext(tempUE)
+			return
+		}
+		verifiedGUTI := verifiedReq.GUTI
+		if verifiedGUTI == nil {
+			verifiedGUTI = &emm.GUTI{MMEGI: s.nfCfg.MMEGI, MMEC: s.nfCfg.MMEC, MTMSI: verifiedReq.MTMSI}
+			plmn, encodeErr := security.EncodePLMN(s.nfCfg.MCC, s.nfCfg.MNC)
+			if encodeErr != nil {
+				s.removeUEContext(tempUE)
+				return
+			}
+			copy(verifiedGUTI.PLMN[:], plmn)
+		}
+		if uecontext.SerialiseGUTI(verifiedGUTI) != gutiStr {
+			log.Warn("s1ap: Extended Service Request verified identity mismatch")
+			s.removeUEContext(tempUE)
+			return
+		}
+		if s.postInitialESRVerification != nil {
+			s.postInitialESRVerification()
+		}
+		// Pin the authoritative registry owner from the final security commit
+		// through binding publication and the ICS handoff. The expensive crypto
+		// verification intentionally runs before this bounded operation lease.
+		// Remove therefore either wins before acquisition, or waits until this
+		// authenticated ESR has completed all context mutations and transferred
+		// any delayed ICS work to its own bounded lifetime owner.
+		operationLifetime, live := s.ueManager.AcquireOperationLifetime(realUE)
+		if !live {
+			log.Warn("s1ap: Extended Service Request owner lifetime ended before security commit")
+			s.removeUEContext(tempUE)
+			return
+		}
+		if !s.beginInitialUEOwnerOperation(realUE, operationLifetime) {
+			operationLifetime.Release()
+			log.Warn("s1ap: Extended Service Request contained behind active UE operation or replacement barrier")
+			s.releaseTemporaryInitialUE(tempUE, enbAddr, associationEpoch, tempMmeUEID, enbUEID)
+			return
+		}
+		defer s.finishInitialUEOwnerOperationWithLifetime(realUE, operationLifetime)
+		realUE.Lock()
+		securityUnchanged := realUE.IntAlg == intAlg && realUE.EncAlg == encAlg &&
+			realUE.NASKSI == nasKSI && uint32(realUE.ULNASCount) < count &&
+			bytes.Equal(realUE.KNASint, knasInt) && bytes.Equal(realUE.KNASenc, knasEnc)
+		identityUnchanged := realUE.MMEUES1APID == registeredMMEID && realUE.IMSI == registeredIMSI &&
+			operationLifetime.Valid() && s.ueManager.OwnsContextIdentifiers(realUE, registeredMMEID, registeredIMSI, gutiStr)
+		if !securityUnchanged || !identityUnchanged {
+			realUE.Unlock()
+			log.Warn("s1ap: Extended Service Request context changed before security commit")
+			s.removeUEContext(tempUE)
+			return
+		}
+		realUE.ULNASCount = security.NASCount(count)
+		realUE.Unlock()
+		if s.afterInitialESRCountCommit != nil {
+			s.afterInitialESRCountCommit(realUE, operationLifetime)
+		}
+	}
+	if req.ServiceType == emm.ServiceTypeMobileOriginatingCSFallbackEmergency {
+		if err := s.sendProtectedServiceRejectForUE(realUE, tempMmeUEID, enbUEID, enbAddr, associationEpoch, emm.CauseCSDomainNotAvailable, "idle emergency MO-CSFB Extended Service Request"); err != nil {
+			log.Warn("s1ap: emergency Extended Service Request reject send failed", zap.Error(err))
+		}
+		log.Warn("s1ap: emergency MO-CSFB rejected: CS emergency service unsupported",
+			zap.Uint8("emm_cause", emm.CauseCSDomainNotAvailable))
+		s.removeUEContext(tempUE)
+		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "emergency_reject").Inc()
 		return
 	}
 	if req.ServiceType == emm.ServiceTypeMobileOriginatingCSFallback {
-		if err := s.sendProtectedServiceRejectForUE(realUE, tempMmeUEID, enbUEID, enbAddr, emm.CauseCSDomainNotAvailable, "idle MO-CSFB Extended Service Request"); err != nil {
+		if err := s.sendProtectedServiceRejectForUE(realUE, tempMmeUEID, enbUEID, enbAddr, associationEpoch, emm.CauseCSDomainNotAvailable, "idle MO-CSFB Extended Service Request"); err != nil {
 			log.Warn("s1ap: Extended Service Request CSFB reject send failed", zap.Error(err))
 		}
 		// The temporary InitialUE context has served only as the current S1
 		// route. The authoritative EPS context and all PDNs remain untouched.
-		s.ueManager.Remove(tempUE)
+		s.removeUEContext(tempUE)
 		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "csfb_reject").Inc()
 		return
 	}
@@ -502,16 +765,26 @@ func (s *Server) resumeIdleUEFromInitialUE(
 	tempUE.Lock()
 	enbUEID := tempUE.ENBS1APID
 	enbAddr := tempUE.ENBGlobalID
+	associationEpoch := tempUE.S1AssociationEpoch
+	tempMmeUEID := tempUE.MMEUES1APID
 	tempUE.Unlock()
 
+	unlockTuple, tupleErr := s.lockS1TupleMutation(realUE, enbAddr, associationEpoch, enbUEID)
+	if tupleErr != nil {
+		log.Warn("s1ap: Extended Service Request tuple publication blocked by exact Reset reservation", zap.Error(tupleErr))
+		s.releaseTemporaryInitialUE(tempUE, enbAddr, associationEpoch, tempMmeUEID, enbUEID)
+		return
+	}
 	realUE.Lock()
 	realUE.StopTimer(uecontext.TimerT3413)
 	releasePending := realUE.S1ReleasePending
 	releaseENBID := realUE.S1ReleaseENBID
 	realUE.ENBS1APID = enbUEID
 	realUE.ENBGlobalID = enbAddr
+	realUE.S1AssociationEpoch = associationEpoch
 	realUE.S1BindingGeneration++
 	realUE.S1BindingState = uecontext.S1BindingActive
+	realUE.SetECMState(emm.ECMConnected)
 	if tai != nil {
 		realUE.TAI = emmTAIFromS1AP(tai)
 	}
@@ -524,26 +797,29 @@ func (s *Server) resumeIdleUEFromInitialUE(
 		if err := s.createASSecuritySnapshotLocked(realUE, "service_request"); err != nil {
 			realUE.AttachStep = uecontext.AttachStepNone
 			realUE.Unlock()
-			s.ueManager.Remove(tempUE)
+			unlockTuple()
+			s.removeUEContext(tempUE)
 			log.Warn("s1ap: resume AS security snapshot failed", zap.Error(err))
-			s.sendServiceReject(realMmeUEID, enbUEID, enbAddr, emm.CauseNetworkFailure)
+			if failErr := s.sendServiceRejectAndResolveDDN(realUE, realMmeUEID, enbUEID, enbAddr,
+				associationEpoch, emm.CauseNetworkFailure, "service_request_as_security_failed"); failErr != nil {
+				log.Warn("s1ap: Extended Service Request fail-closed reject/release failed", zap.Error(failErr))
+			}
 			metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "reject").Inc()
 			return
 		}
 	}
 	newBindingGeneration := realUE.S1BindingGeneration
 	realUE.Unlock()
+	unlockTuple()
 	s.noteDDNServiceRequest(realUE, enbUEID, newBindingGeneration)
 
-	s.ueManager.Remove(tempUE)
+	s.removeUEContext(tempUE)
 	if resumeErr != nil {
 		log.Warn("s1ap: resume rejected due to incomplete retained bearer policy", zap.Error(resumeErr))
-		realUE.Lock()
-		realUE.SetEMMState(emm.StateRegistered)
-		realUE.SetECMState(emm.ECMIdle)
-		realUE.AttachStep = uecontext.AttachStepNone
-		realUE.Unlock()
-		s.sendServiceReject(realMmeUEID, enbUEID, enbAddr, emm.CauseNetworkFailure)
+		if failErr := s.sendServiceRejectAndResolveDDN(realUE, realMmeUEID, enbUEID, enbAddr,
+			associationEpoch, emm.CauseNetworkFailure, "service_request_resume_policy_rejected"); failErr != nil {
+			log.Warn("s1ap: Extended Service Request fail-closed reject/release failed", zap.Error(failErr))
+		}
 		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "reject").Inc()
 		return
 	}
@@ -569,6 +845,9 @@ func (s *Server) resumeIdleUEFromInitialUE(
 		zap.Uint8("ebi", defaultEBI),
 		zap.Int("resume_bearer_count", len(resumeBearers)),
 		zap.Bool("s1_release_pending", releasePending))
+	if s.beforeInitialESRResumeICS != nil {
+		s.beforeInitialESRResumeICS(realUE)
+	}
 
 	s.sendResumeICSWhenReleaseClears(realUE, releasePending, releaseENBID, enbUEID, newBindingGeneration, sendResumeICS, log)
 }
@@ -902,27 +1181,35 @@ func pdnARPPriorityForResumeLocked(ue *uecontext.Context, pdn *uecontext.PDNCont
 }
 
 type serviceRequestMBRGroup struct {
-	sgwAddr  string
-	sgwcTEID uint32
-	bearers  []gtpv2.ModifyBearer
+	sgwAddr    string
+	sgwcTEID   uint32
+	mmeS11TEID uint32
+	bearers    []gtpv2.ModifyBearer
 }
 
 func serviceRequestMBRGroupsLocked(ue *uecontext.Context) []serviceRequestMBRGroup {
+	// A Modify Bearer Request can carry multiple Bearer Contexts to be
+	// modified. Coalesce every bearer that targets the same S11 control-plane
+	// tunnel so the SGW never sees overlapping transactions for that tunnel.
 	type groupKey struct {
-		legacyDefault bool
-		sgwAddr       string
-		sgwcTEID      uint32
+		sgwAddr  string
+		sgwcTEID uint32
 	}
 
 	groups := make(map[groupKey]*serviceRequestMBRGroup, len(ue.PDNs)+1)
 	seen := make(map[uint8]struct{}, len(ue.PDNs)+len(ue.DedicatedBearers)+1)
 
-	ensureGroup := func(legacyDefault bool, sgwAddr string, sgwcTEID uint32) *serviceRequestMBRGroup {
-		key := groupKey{legacyDefault: legacyDefault, sgwAddr: sgwAddr, sgwcTEID: sgwcTEID}
+	ensureGroup := func(sgwAddr string, sgwcTEID, mmeS11TEID uint32) *serviceRequestMBRGroup {
+		key := groupKey{sgwAddr: sgwAddr, sgwcTEID: sgwcTEID}
 		if grp, ok := groups[key]; ok {
+			if grp.mmeS11TEID != mmeS11TEID {
+				// Zero is an explicit invalid marker consumed by the publication
+				// gate. One SGW-C tunnel cannot have two local MME owners.
+				grp.mmeS11TEID = 0
+			}
 			return grp
 		}
-		grp := &serviceRequestMBRGroup{sgwAddr: sgwAddr, sgwcTEID: sgwcTEID}
+		grp := &serviceRequestMBRGroup{sgwAddr: sgwAddr, sgwcTEID: sgwcTEID, mmeS11TEID: mmeS11TEID}
 		groups[key] = grp
 		return grp
 	}
@@ -941,20 +1228,20 @@ func serviceRequestMBRGroupsLocked(ue *uecontext.Context) []serviceRequestMBRGro
 			continue
 		}
 
-		legacyDefault := proc.LinkedEBI == ue.DefaultEBI
 		sgwAddr := ue.SGWAddress
 		sgwcTEID := ue.SGWC_TEID
+		mmeS11TEID := ue.LocalS11TEID
 		if pdn := pdnByDefaultEBI[proc.LinkedEBI]; pdn != nil {
 			sgwAddr = pdn.SGWAddress
 			sgwcTEID = pdn.SGWC_TEID
-			legacyDefault = pdn.DefaultEBI == ue.DefaultEBI
+			mmeS11TEID = pdn.LocalS11TEID
 		}
 		if sgwcTEID == 0 {
 			continue
 		}
 
 		seen[ebi] = struct{}{}
-		grp := ensureGroup(legacyDefault, sgwAddr, sgwcTEID)
+		grp := ensureGroup(sgwAddr, sgwcTEID, mmeS11TEID)
 		grp.bearers = append(grp.bearers, gtpv2.ModifyBearer{
 			EBI:       proc.AssignedEBI,
 			ENBU_TEID: proc.ENBS1UTEID,
@@ -973,7 +1260,7 @@ func serviceRequestMBRGroupsLocked(ue *uecontext.Context) []serviceRequestMBRGro
 			continue
 		}
 		seen[pdn.DefaultEBI] = struct{}{}
-		grp := ensureGroup(pdn.DefaultEBI == ue.DefaultEBI, pdn.SGWAddress, pdn.SGWC_TEID)
+		grp := ensureGroup(pdn.SGWAddress, pdn.SGWC_TEID, pdn.LocalS11TEID)
 		grp.bearers = append(grp.bearers, gtpv2.ModifyBearer{
 			EBI:       pdn.DefaultEBI,
 			ENBU_TEID: pdn.ENBU_TEID,
@@ -983,7 +1270,7 @@ func serviceRequestMBRGroupsLocked(ue *uecontext.Context) []serviceRequestMBRGro
 
 	if ue.DefaultEBI != 0 {
 		if _, ok := seen[ue.DefaultEBI]; !ok && ue.SGWC_TEID != 0 && ue.ENBU_TEID != 0 && len(ue.ENBU_IP) != 0 {
-			grp := ensureGroup(true, ue.SGWAddress, ue.SGWC_TEID)
+			grp := ensureGroup(ue.SGWAddress, ue.SGWC_TEID, ue.LocalS11TEID)
 			grp.bearers = append(grp.bearers, gtpv2.ModifyBearer{
 				EBI:       ue.DefaultEBI,
 				ENBU_TEID: ue.ENBU_TEID,
@@ -1026,7 +1313,18 @@ func (s *Server) sendResumeICSWhenReleaseClears(
 	send func(),
 	log *zap.Logger,
 ) {
+	lifetime, ok := s.ueManager.AcquireOperationLifetime(ue)
+	if !ok || !s.beginResumeICSOperation(ue, expectedGeneration, lifetime) {
+		if ok {
+			lifetime.Release()
+		}
+		log.Info("s1ap: resume ICS cancelled because UE lifetime is ending",
+			zap.Uint32("new_enb_ue_id", newENBUEID),
+			zap.Uint64("expected_binding_generation", expectedGeneration))
+		return
+	}
 	if !releasePending {
+		defer s.finishUEAssociationOperationWithLifetime(ue, lifetime)
 		send()
 		return
 	}
@@ -1035,6 +1333,7 @@ func (s *Server) sendResumeICSWhenReleaseClears(
 		zap.Uint32("new_enb_ue_id", newENBUEID),
 		zap.Duration("timeout", serviceRequestReleaseWaitTimeout))
 	go func() {
+		defer s.finishUEAssociationOperationWithLifetime(ue, lifetime)
 		deadline := time.Now().Add(serviceRequestReleaseWaitTimeout)
 		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
@@ -1193,6 +1492,7 @@ func serviceRequestExpectedShortMACHex(d *emm.ServiceRequestMACDetails) string {
 // when the ICS was triggered by a Service Request (attachStep == WaitingICSRespSR).
 // It sends a Modify Bearer Request and persists the updated UE context.
 func (s *Server) handleServiceRequestReestablished(ue *uecontext.Context, log *zap.Logger) {
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
 	ue.SetEMMState(emm.StateRegistered)
 	ue.AttachStep = uecontext.AttachStepNone
@@ -1202,14 +1502,20 @@ func (s *Server) handleServiceRequestReestablished(ue *uecontext.Context, log *z
 	mmeUEID := ue.MMEUES1APID
 	imsi := ue.IMSI
 	mbrGroups := serviceRequestMBRGroupsLocked(ue)
+	dispatches, publishErr := s.publishResumeAccessModifyBearersLocked(ue, mbrGroups)
 
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
 	metrics.NASProceduresTotal.WithLabelValues("ServiceRequest", "accept").Inc()
 	if wasPaging {
 		metrics.PagingTotal.WithLabelValues("success").Inc()
 	}
 	log.Info("s1ap: Service Request re-established", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi))
+	// A context recovered after an MME restart has no new Attach Complete or
+	// secondary IMS bearer Accept. The successful resume ICS is its first safe,
+	// deterministic opportunity to deliver the one-shot operator name.
+	s.trySendPendingAttachEMMInformation(ue, "service-request", log)
 	s.noteDDNResumeInProgress(ue)
 	s.logPostICSDebugWindow(ue, "service_request_reestablished")
 
@@ -1222,82 +1528,164 @@ func (s *Server) handleServiceRequestReestablished(ue *uecontext.Context, log *z
 	// paging for an SMS-indicator, not a CS call). completeSGsPaging is a
 	// no-op if processExtendedServiceRequest already completed it.
 	s.completeSGsPaging(ue)
-
-	for _, group := range mbrGroups {
-		if group.sgwcTEID == 0 || len(group.bearers) == 0 {
-			continue
-		}
-		mbr := &gtpv2.ModifyBearerRequest{
-			SGWAddress: group.sgwAddr,
-			SGWC_TEID:  group.sgwcTEID,
-			Bearers:    append([]gtpv2.ModifyBearer(nil), group.bearers...),
-			RATType:    gtpv2.RATTypeEUTRAN,
-		}
-		if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
-			s.log.Warn("s1ap: ServiceRequest: SendMBR failed", zap.Error(err))
-		}
+	if publishErr != nil {
+		s.log.Warn("s1ap: ServiceRequest: access MBR ownership failed closed", zap.Error(publishErr))
+		s.failDDNPagingIfPending(ue, "service_request_mbr_ownership_failed")
+		return
 	}
+	s.dispatchResumeAccessModifyBearers(mmeUEID, "service-request", dispatches)
 }
 
 func (s *Server) handleActiveTAUReestablished(ue *uecontext.Context, log *zap.Logger) {
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
-	ue.SetEMMState(emm.StateRegistered)
-	ue.AttachStep = uecontext.AttachStepNone
+	completionPending := ue.TAUCompletePending
+	if completionPending {
+		// The ICS response and TAU Complete are independent prerequisites. If
+		// access setup won first, retain the completion phase and T3450 owner.
+		ue.SetEMMState(emm.StateTrackingAreaUpdating)
+		ue.AttachStep = uecontext.AttachStepWaitingTAUComplete
+	} else {
+		ue.SetEMMState(emm.StateRegistered)
+		ue.AttachStep = uecontext.AttachStepNone
+	}
 
 	mmeUEID := ue.MMEUES1APID
 	imsi := ue.IMSI
 	mbrGroups := serviceRequestMBRGroupsLocked(ue)
+	dispatches, publishErr := s.publishResumeAccessModifyBearersLocked(ue, mbrGroups)
 
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
-	log.Info("s1ap: Active-flag TAU access re-established", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi))
+	log.Info("s1ap: Active-flag TAU access re-established", zap.Uint32("mme_ue_id", mmeUEID), zap.String("imsi", imsi), zap.Bool("tau_complete_pending", completionPending))
+	if !completionPending {
+		s.sendPostTAUEMMInformation(ue, log)
+	}
 	s.logPostICSDebugWindow(ue, "tau_active_reestablished")
 
-	for _, group := range mbrGroups {
-		if group.sgwcTEID == 0 || len(group.bearers) == 0 {
-			continue
-		}
-		mbr := &gtpv2.ModifyBearerRequest{
-			SGWAddress: group.sgwAddr,
-			SGWC_TEID:  group.sgwcTEID,
-			Bearers:    append([]gtpv2.ModifyBearer(nil), group.bearers...),
-			RATType:    gtpv2.RATTypeEUTRAN,
-		}
-		if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
-			s.log.Warn("s1ap: ActiveTAU: SendMBR failed", zap.Error(err))
-		}
+	if publishErr != nil {
+		s.log.Warn("s1ap: ActiveTAU: access MBR ownership failed closed", zap.Error(publishErr))
+		return
 	}
+	s.dispatchResumeAccessModifyBearers(mmeUEID, "active-tau", dispatches)
 }
 
-// sendServiceReject sends a plain NAS Service Reject via Downlink NAS Transport.
-func (s *Server) sendServiceReject(mmeUEID, enbUEID uint32, enbAddr string, cause uint8) {
+// sendServiceReject sends a plain NAS Service Reject on the immutable InitialUE
+// association. It does not resolve the route again by address or MME ID: a
+// same-address reconnect cannot inherit this temporary logical connection.
+func (s *Server) sendServiceReject(mmeUEID, enbUEID uint32, enbAddr string, associationEpoch uint64, cause uint8) error {
 	reject := emm.EncodeServiceReject(cause)
+	msg := pdu.BuildInitiatingMessage(pdu.ProcDownlinkNASTransport, aper.CriticalityIgnore, []pdu.ProtocolIE{
+		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(mmeUEID)},
+		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(enbUEID)},
+		{ID: pdu.IENAS_PDU, Criticality: aper.CriticalityReject, Value: ies.EncodeNASPDU(reject)},
+	})
+	if err := s.sendToAssociationConfirmed(enbAddr, associationEpoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		s.log.Warn("s1ap: Service Reject exact write failed",
+			zap.Uint32("route_mme_ue_id", mmeUEID),
+			zap.Uint32("route_enb_ue_id", enbUEID),
+			zap.Uint64("association_epoch", associationEpoch),
+			zap.Uint8("emm_message_type", reject[1]),
+			zap.Uint8("emm_cause", cause),
+			zap.Error(err))
+		return err
+	}
 	s.log.Info("s1ap: Service Reject sent",
 		zap.Uint32("route_mme_ue_id", mmeUEID),
 		zap.Uint32("route_enb_ue_id", enbUEID),
+		zap.Uint64("association_epoch", associationEpoch),
 		zap.Uint8("emm_message_type", reject[1]),
 		zap.Uint8("emm_cause", cause))
-	s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, reject)
+	return nil
+}
+
+// sendServiceRejectAndResolveDDN linearises the exact UE-facing reject before
+// any SGW-facing DDN Failure Indication, then closes the newly published S1
+// tuple and transfers terminal network cleanup to the already-admitted owner.
+// A failed reject still settles the local wake and terminalises the context,
+// but is never reported to the SGW as a rejection delivered to the UE.
+func (s *Server) sendServiceRejectAndResolveDDN(ue *uecontext.Context, mmeUEID, enbUEID uint32,
+	enbAddr string, associationEpoch uint64, cause uint8, reason string,
+) error {
+	rejectErr := s.sendServiceReject(mmeUEID, enbUEID, enbAddr, associationEpoch, cause)
+	if rejectErr != nil {
+		s.failDDNPagingWithoutFailureIndication(ue, reason+"_service_reject_submission_failed")
+	} else {
+		s.failDDNPagingForServiceReject(ue, reason)
+	}
+	releaseErr := s.sendUEContextReleaseCommandConfirmed(enbAddr, associationEpoch, mmeUEID, enbUEID, s1ReplacementSCTPWriteTimeout)
+	if releaseErr != nil {
+		s.log.Warn("s1ap: fail-closed UE Context Release exact write failed",
+			zap.Uint32("route_mme_ue_id", mmeUEID), zap.Uint32("route_enb_ue_id", enbUEID),
+			zap.String("remote", enbAddr), zap.Uint64("association_epoch", associationEpoch),
+			zap.String("reason", reason), zap.Error(releaseErr))
+	}
+	s.requestNetworkDetach(ue)
+	if rejectErr != nil {
+		return rejectErr
+	}
+	return releaseErr
 }
 
 // sendProtectedServiceRejectForUE completes an ESR using the authoritative
 // UE NAS security context while allowing InitialUE ESR to route over its
 // temporary S1 context. Reserving the DL COUNT under the UE lock prevents a
 // concurrent ESM activation from reusing the Service Reject sequence number.
-func (s *Server) sendProtectedServiceRejectForUE(ue *uecontext.Context, routeMMEID, routeENBID uint32, routeENBAddr string, cause uint8, name string) error {
+func (s *Server) sendProtectedServiceRejectForUE(ue *uecontext.Context, routeMMEID, routeENBID uint32, routeENBAddr string, routeAssociationEpoch uint64, cause uint8, name string) error {
+	if ue == nil {
+		return fmt.Errorf("protect Service Reject: nil UE")
+	}
 	plain := emm.EncodeServiceReject(cause)
+	// Every production caller is already inside the authenticated InitialUE or
+	// UE-associated operation which won Manager lifetime ownership. Do not
+	// acquire a nested lease here: an external Remove may already be waiting on
+	// that winning outer operation and must not suppress its bounded terminal
+	// response.
+	ue.S1ProcedureDispatchMu.Lock()
+	defer ue.S1ProcedureDispatchMu.Unlock()
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(ue.MMEUES1APID)
+	if !indexedOK || indexed != ue || ue.S1AssociationOperations == 0 || ue.S1ResetPending || ue.S1TerminalRemovalPending {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return fmt.Errorf("protect Service Reject: UE owner is no longer active")
+	}
 	dlCount := uint32(ue.DLNASCount)
 	protected, err := nas.EncodeIntegrityAndCiphered(plain, ue.IntAlg, ue.EncAlg, ue.KNASint, ue.KNASenc, dlCount)
+	var msg []byte
 	if err == nil {
+		msg = pdu.BuildInitiatingMessage(pdu.ProcDownlinkNASTransport, aper.CriticalityIgnore, []pdu.ProtocolIE{
+			{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(routeMMEID)},
+			{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(routeENBID)},
+			{ID: pdu.IENAS_PDU, Criticality: aper.CriticalityReject, Value: ies.EncodeNASPDU(protected)},
+		})
+		// A protected PDU that reached the exact-send boundary permanently
+		// consumes its COUNT.  A later SCTP error may be ambiguous; reusing the
+		// same count/key stream would violate NAS security.
 		ue.DLNASCount.Increment()
-		ue.LastDownlinkNASMessage = name
 	}
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("protect Service Reject: %w", err)
 	}
-	if err := s.sendDownlinkNASTransport(routeENBAddr, routeMMEID, routeENBID, protected); err != nil {
+	if err := s.sendToAssociationConfirmedAndCommit(routeENBAddr, routeAssociationEpoch, msg, s1ReplacementSCTPWriteTimeout, func() error {
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(ue.MMEUES1APID)
+		if !indexedOK || indexed != ue || ue.S1AssociationOperations == 0 || uint32(ue.DLNASCount) != dlCount+1 ||
+			ue.S1ResetPending || ue.S1TerminalRemovalPending {
+			ue.Unlock()
+			s.s1ReplacementMu.Unlock()
+			return fmt.Errorf("send Service Reject: UE owner changed after confirmed write")
+		}
+		ue.LastDownlinkNASMessage = name
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return nil
+	}); err != nil {
 		return fmt.Errorf("send Service Reject: %w", err)
 	}
 	s.log.Info("s1ap: protected Service Reject sent",

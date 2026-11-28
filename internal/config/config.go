@@ -1,11 +1,17 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package config
 
 import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/vectorcore/mme/internal/nas/emm"
 	nastimer "github.com/vectorcore/mme/internal/nas/timer"
 	"github.com/vectorcore/mme/internal/plmn"
 	"gopkg.in/yaml.v3"
@@ -79,8 +85,114 @@ type EMMTimersConfig struct {
 }
 
 type NASConfig struct {
+	IMSIPv6PolicyFile        string                         `yaml:"ims_ipv6_policy_file"`
 	EPSNetworkFeatureSupport EPSNetworkFeatureSupportConfig `yaml:"eps_network_feature_support"`
-	Timers                   NASTimersConfig                `yaml:"timers"`
+	EmergencyNumberList      []EmergencyNumberConfig        `yaml:"emergency_number_list"`
+	// EncodedEmergencyNumberList is derived and validated during Load. It is
+	// the complete IEI 0x34 TLV supplied to Attach Accept and TAU Accept.
+	EncodedEmergencyNumberList []byte          `yaml:"-"`
+	Timers                     NASTimersConfig `yaml:"timers"`
+}
+
+type EmergencyNumberConfig struct {
+	Number   string `yaml:"number"`
+	Category uint8  `yaml:"category"`
+}
+
+func (c *NASConfig) UnmarshalYAML(value *yaml.Node) error {
+	if err := validateYAMLMappingKeys(value, "nas", map[string]map[string]struct{}{
+		"eps_network_feature_support": {"ims_voice_over_ps": {}},
+		"emergency_number_list":       nil,
+		"ims_ipv6_policy_file":        nil,
+		"timers": {
+			"t3402": {},
+			"t3396": {},
+			"t3412": {},
+			"t3423": {},
+		},
+	}); err != nil {
+		return err
+	}
+	for i := 0; i < len(value.Content); i += 2 {
+		if value.Content[i].Value != "emergency_number_list" {
+			continue
+		}
+		list := value.Content[i+1]
+		if list.Kind != yaml.SequenceNode || len(list.Content) == 0 {
+			return fmt.Errorf("nas.emergency_number_list must contain at least one entry when present")
+		}
+	}
+	type plain NASConfig
+	decoded := plain(*c) // preserve defaults for omitted NAS keys
+	if err := value.Decode(&decoded); err != nil {
+		return err
+	}
+	if path := decoded.IMSIPv6PolicyFile; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/") {
+		return fmt.Errorf("nas.ims_ipv6_policy_file must be a canonical absolute file path")
+	}
+	*c = NASConfig(decoded)
+	return nil
+}
+
+func (c *EmergencyNumberConfig) UnmarshalYAML(value *yaml.Node) error {
+	if err := validateYAMLMappingKeys(value, "nas.emergency_number_list entry", map[string]map[string]struct{}{
+		"number":   nil,
+		"category": nil,
+	}); err != nil {
+		return err
+	}
+	for i := 0; i < len(value.Content); i += 2 {
+		if value.Content[i].Value == "number" && value.Content[i+1].Tag != "!!str" {
+			return fmt.Errorf("nas.emergency_number_list number must be a quoted string")
+		}
+	}
+	type plain EmergencyNumberConfig
+	var decoded plain
+	if err := value.Decode(&decoded); err != nil {
+		return err
+	}
+	*c = EmergencyNumberConfig(decoded)
+	return nil
+}
+
+// validateYAMLMappingKeys makes the emergency-signalling configuration
+// fail closed on misspellings while leaving unrelated legacy configuration
+// compatibility unchanged. A non-nil child map also validates one nested
+// mapping level.
+func validateYAMLMappingKeys(node *yaml.Node, context string, allowed map[string]map[string]struct{}) error {
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("%s must be a mapping", context)
+	}
+	seen := make(map[string]struct{}, len(node.Content)/2)
+	for i := 0; i < len(node.Content); i += 2 {
+		key, child := node.Content[i].Value, node.Content[i+1]
+		childAllowed, ok := allowed[key]
+		if !ok {
+			return fmt.Errorf("%s contains unknown key %q", context, key)
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("%s contains duplicate key %q", context, key)
+		}
+		seen[key] = struct{}{}
+		if childAllowed == nil {
+			continue
+		}
+		if child.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s.%s must be a mapping", context, key)
+		}
+		nestedSeen := make(map[string]struct{}, len(child.Content)/2)
+		for j := 0; j < len(child.Content); j += 2 {
+			nestedKey := child.Content[j].Value
+			if _, ok := childAllowed[nestedKey]; !ok {
+				return fmt.Errorf("%s.%s contains unknown key %q", context, key, nestedKey)
+			}
+			if _, duplicate := nestedSeen[nestedKey]; duplicate {
+				return fmt.Errorf("%s.%s contains duplicate key %q", context, key, nestedKey)
+			}
+			nestedSeen[nestedKey] = struct{}{}
+		}
+	}
+	return nil
 }
 
 type EPSNetworkFeatureSupportConfig struct {
@@ -146,10 +258,13 @@ type PeerMMEConfig struct {
 
 // S11Config holds the GTPv2-C S11 interface configuration (MME ↔ S-GW).
 type S11Config struct {
-	BindAddress            string    `yaml:"bind_address"`             // local IP for MME S11 socket
-	BindPort               int       `yaml:"bind_port"`                // default 2123
-	RecoveryRestartCounter uint8     `yaml:"recovery_restart_counter"` // GTPv2 Restart Counter; persistent mode: first start only
-	QoS                    QoSConfig `yaml:"qos"`
+	BindAddress                string        `yaml:"bind_address"`                  // local IP for MME S11 socket
+	BindPort                   int           `yaml:"bind_port"`                     // default 2123
+	RecoveryRestartCounter     uint8         `yaml:"recovery_restart_counter"`      // bootstrap value when no durable counter exists
+	RecoveryRestartCounterFile string        `yaml:"recovery_restart_counter_file"` // optional durable counter advanced before every start
+	TransactionTimeout         time.Duration `yaml:"transaction_timeout"`           // T3 response timer for every outbound S11 transaction
+	MaxRetries                 uint8         `yaml:"max_retries"`                   // retransmissions after the initial request
+	QoS                        QoSConfig     `yaml:"qos"`
 }
 
 type PagingConfig struct {
@@ -160,9 +275,11 @@ type PagingConfig struct {
 }
 
 type GatewaySelectionConfig struct {
-	DNS GatewaySelectionDNSConfig `yaml:"dns"`
-	SGW GatewaySelectionSGWConfig `yaml:"sgw"`
-	PGW GatewaySelectionPGWConfig `yaml:"pgw"`
+	DNS            GatewaySelectionDNSConfig    `yaml:"dns"`
+	SGW            GatewaySelectionSGWConfig    `yaml:"sgw"`
+	PGW            GatewaySelectionPGWConfig    `yaml:"pgw"`
+	Sites          []GatewaySelectionSiteConfig `yaml:"sites"`
+	SubscriberSGWs []SubscriberSGWConfig        `yaml:"subscriber_sgws"`
 }
 
 type GatewaySelectionDNSConfig struct {
@@ -194,15 +311,13 @@ type GatewaySelectionSGWConfig struct {
 
 type GatewaySelectionPGWConfig struct {
 	PGWAddress      string `yaml:"pgw_address"`
+	S8PGWAddress    string `yaml:"s8_pgw_address"`
 	PreferS6AStatic bool   `yaml:"prefer_s6a_static"`
 }
 
 type NFConfig struct {
-	// Deprecated: Origin-Host and Origin-Realm are set under diameter only.
-	// These capture a leftover nf.origin_host/nf.origin_realm so startup can
-	// warn about it; nothing else reads them.
-	LegacyOriginHost    string    `yaml:"origin_host"`
-	LegacyOriginRealm   string    `yaml:"origin_realm"`
+	OriginHost          string    `yaml:"origin_host"`
+	OriginRealm         string    `yaml:"origin_realm"`
 	MMEName             string    `yaml:"mme_name"` // optional S1AP MMEname VisibleString
 	MCC                 string    `yaml:"mcc"`
 	MNC                 string    `yaml:"mnc"`
@@ -279,6 +394,16 @@ type SGdConfig struct {
 	SGdSCAddressEncoding string        `yaml:"sgd_sc_address_encoding"`
 	MMENumberForMTSMS    string        `yaml:"mme_number_for_mt_sms"`
 	TransactionTimeout   time.Duration `yaml:"transaction_timeout"`
+	// NonBroadcastLAI opts into standards SMS-only Attach/TAU advertising.
+	// The operator must reserve this LAI and never broadcast it on GERAN/UTRAN.
+	// Omitting it preserves the legacy SGd peer interoperability behavior.
+	NonBroadcastLAI *SGdLAIConfig `yaml:"non_broadcast_lai"`
+}
+
+type SGdLAIConfig struct {
+	MCC string `yaml:"mcc"`
+	MNC string `yaml:"mnc"`
+	LAC uint16 `yaml:"lac"`
 }
 
 // SMSConfig is cross-cutting SMS routing policy that is not owned by either
@@ -420,7 +545,7 @@ type S6aULRConfig struct {
 // instance owns its own database file; there is no shared/networked mode
 // (inter-MME context transfer is handled by S10, not a shared store).
 type DatabaseConfig struct {
-	Mode            string `yaml:"mode"` // memory | persistent
+	Mode            string `yaml:"mode"`     // memory | persistent
 	Database        string `yaml:"database"` // SQLite file path
 	MaxOpenConns    int    `yaml:"pool_size"`
 	MaxIdleConns    int    `yaml:"pool_idle"`
@@ -443,8 +568,27 @@ type APIConfig struct {
 }
 
 type SecurityConfig struct {
-	IntegrityAlgorithms []string `yaml:"integrity_algorithms"` // EIA2, EIA1, EIA0
+	IntegrityAlgorithms []string `yaml:"integrity_algorithms"` // EIA2, EIA1 (ordinary AKA requires integrity)
 	CipheringAlgorithms []string `yaml:"ciphering_algorithms"` // EEA2, EEA1, EEA0
+}
+
+// ValidateIntegrityPolicy rejects null integrity for ordinary authenticated EPS
+// service. Emergency attach without AKA is not supported by this MME.
+func (cfg SecurityConfig) ValidateIntegrityPolicy() error {
+	if len(cfg.IntegrityAlgorithms) == 0 {
+		return fmt.Errorf("security.integrity_algorithms must contain EIA2 or EIA1")
+	}
+	seen := make(map[string]bool, len(cfg.IntegrityAlgorithms))
+	for _, alg := range cfg.IntegrityAlgorithms {
+		if alg != "EIA2" && alg != "EIA1" {
+			return fmt.Errorf("security.integrity_algorithms: %q is not permitted for ordinary authenticated EPS service; use EIA2 or EIA1", alg)
+		}
+		if seen[alg] {
+			return fmt.Errorf("security.integrity_algorithms: duplicate %q", alg)
+		}
+		seen[alg] = true
+	}
+	return nil
 }
 
 func Load(path string) (*Config, error) {
@@ -506,8 +650,10 @@ func Load(path string) (*Config, error) {
 			BindPort:    2124,
 		},
 		S11: S11Config{
-			BindAddress: "0.0.0.0",
-			BindPort:    2123,
+			BindAddress:        "0.0.0.0",
+			BindPort:           2123,
+			TransactionTimeout: 3 * time.Second,
+			MaxRetries:         3,
 		},
 		Paging: PagingConfig{
 			DDNEnabled:         true,
@@ -545,7 +691,7 @@ func Load(path string) (*Config, error) {
 			BindPort:    8080,
 		},
 		Security: SecurityConfig{
-			IntegrityAlgorithms: []string{"EIA2", "EIA1", "EIA0"},
+			IntegrityAlgorithms: []string{"EIA2", "EIA1"},
 			CipheringAlgorithms: []string{"EEA2", "EEA1", "EEA0"},
 		},
 		NAS: NASConfig{
@@ -570,13 +716,25 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: parse: %w", err)
 	}
 
+	if cfg.NF.OriginHost == "" {
+		return nil, fmt.Errorf("config: nf.origin_host is required")
+	}
 	if cfg.NF.MCC == "" || cfg.NF.MNC == "" {
 		return nil, fmt.Errorf("config: nf.mcc and nf.mnc are required")
 	}
 	if err := (plmn.PLMN{MCC: cfg.NF.MCC, MNC: cfg.NF.MNC}).Validate(); err != nil {
 		return nil, fmt.Errorf("config: nf PLMN: %w", err)
 	}
+	if err := cfg.Security.ValidateIntegrityPolicy(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
 	if err := validateRoaming(cfg.Roaming); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalGTPCEndpoint(cfg.GatewaySelection.PGW.S8PGWAddress); err != nil {
+		return nil, fmt.Errorf("config: gateway_selection.pgw.s8_pgw_address: %w", err)
+	}
+	if err := validateGatewaySites(cfg.GatewaySelection); err != nil {
 		return nil, err
 	}
 	for name, qos := range map[string]QoSConfig{
@@ -590,6 +748,20 @@ func Load(path string) (*Config, error) {
 		if err := validateQoS(qos); err != nil {
 			return nil, fmt.Errorf("config: %s: %w", name, err)
 		}
+	}
+	if cfg.S11.RecoveryRestartCounterFile != "" {
+		if !filepath.IsAbs(cfg.S11.RecoveryRestartCounterFile) || filepath.Clean(cfg.S11.RecoveryRestartCounterFile) != cfg.S11.RecoveryRestartCounterFile {
+			return nil, fmt.Errorf("config: s11.recovery_restart_counter_file must be a clean absolute path")
+		}
+		if filepath.Base(cfg.S11.RecoveryRestartCounterFile) == "." || filepath.Base(cfg.S11.RecoveryRestartCounterFile) == string(os.PathSeparator) {
+			return nil, fmt.Errorf("config: s11.recovery_restart_counter_file must name a file")
+		}
+	}
+	if cfg.S11.TransactionTimeout <= 0 {
+		return nil, fmt.Errorf("config: s11.transaction_timeout must be greater than 0")
+	}
+	if cfg.S11.MaxRetries > 10 {
+		return nil, fmt.Errorf("config: s11.max_retries must not exceed 10")
 	}
 	if cfg.Diameter.OriginHost == "" || cfg.Diameter.OriginRealm == "" {
 		return nil, fmt.Errorf("config: diameter.origin_host and diameter.origin_realm are required")
@@ -631,6 +803,18 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.S13.Timeout <= 0 {
 		return nil, fmt.Errorf("config: s13.timeout must be greater than 0")
+	}
+	if lai := cfg.SGd.NonBroadcastLAI; lai != nil {
+		if err := (plmn.PLMN{MCC: lai.MCC, MNC: lai.MNC}).Validate(); err != nil {
+			return nil, fmt.Errorf("config: sgd.non_broadcast_lai: %w", err)
+		}
+		if lai.MCC != cfg.NF.MCC || lai.MNC != cfg.NF.MNC {
+			return nil, fmt.Errorf("config: sgd.non_broadcast_lai must use the nf.mcc/nf.mnc PLMN")
+		}
+		// TS 23.003 section 4.1 reserves these values for invalid LAIs.
+		if lai.LAC == 0 || lai.LAC == 0xfffe {
+			return nil, fmt.Errorf("config: sgd.non_broadcast_lai.lac must not be 0 or 65534")
+		}
 	}
 	if cfg.SGd.Enabled {
 		if _, err := NormalizeE164(cfg.SGd.SMSCAddress); err != nil {
@@ -698,6 +882,18 @@ func Load(path string) (*Config, error) {
 	if cfg.Operator.Name.Encoding == "" {
 		cfg.Operator.Name.Encoding = "gsm7"
 	}
+	emergencyNumbers := make([]emm.EmergencyNumber, 0, len(cfg.NAS.EmergencyNumberList))
+	for _, number := range cfg.NAS.EmergencyNumberList {
+		emergencyNumbers = append(emergencyNumbers, emm.EmergencyNumber{
+			Digits:   number.Number,
+			Category: number.Category,
+		})
+	}
+	encodedEmergencyNumbers, err := emm.EncodeEmergencyNumberList(emergencyNumbers)
+	if err != nil {
+		return nil, fmt.Errorf("config: nas.emergency_number_list: %w", err)
+	}
+	cfg.NAS.EncodedEmergencyNumberList = encodedEmergencyNumbers
 	if cfg.NAS.Timers.T3412 <= 0 {
 		return nil, fmt.Errorf("config: nas.timers.t3412 must be greater than 0")
 	}
@@ -754,6 +950,43 @@ func Load(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// validateOptionalGTPCEndpoint validates a static GTP-C endpoint without
+// resolving hostnames. Empty disables the optional endpoint; a missing port
+// implies the standard GTPv2-C port at runtime.
+func validateOptionalGTPCEndpoint(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	host := raw
+	ipCandidate := raw
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		ipCandidate = raw[1 : len(raw)-1]
+	}
+	if parsed := net.ParseIP(ipCandidate); parsed != nil {
+		host = parsed.String()
+	} else if strings.Contains(raw, ":") {
+		var portText string
+		var err error
+		host, portText, err = net.SplitHostPort(raw)
+		if err != nil {
+			return err
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil {
+			return fmt.Errorf("invalid port %q", portText)
+		}
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("port %d is outside 1..65535", port)
+		}
+	}
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("host is empty")
+	}
+	return nil
 }
 
 func validateQoS(cfg QoSConfig) error {

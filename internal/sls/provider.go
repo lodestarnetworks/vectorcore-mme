@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package sls
 
 import (
@@ -151,9 +153,10 @@ func (p *Provider) RequestPosition(ctx context.Context, key string, mmeUEID uint
 		p.log.Warn("sls: RequestPosition rejected", zap.String("key", key), zap.Uint32("mme_ue_id", mmeUEID), zap.String("reason", "transaction capacity reached"), zap.Int("max", p.max))
 		return PositionResult{}, ErrCapacity
 	}
-	// EPS Generic NAS Transport carries no SLs correlation identifier. Keep one
-	// active LPP-capable positioning session per authenticated UE so uplink LPP
-	// is never routed ambiguously to a different E-SMLC transaction.
+	// Generic NAS Transport carries the SLs Correlation-ID as its Routing
+	// Identifier, but the current uplink relay interface deliberately maps by UE
+	// and does not surface that echoed identifier. Keep one active positioning
+	// session per authenticated UE so uplink LPP is never routed ambiguously.
 	for _, active := range p.tx {
 		if active.mmeUEID == mmeUEID {
 			p.mu.Unlock()

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package api
 
 import (
@@ -31,6 +33,9 @@ type UEEntry struct {
 	APNs                            []string `json:"apns,omitempty"`
 	DefaultEBI                      uint8    `json:"default_ebi,omitempty"`
 	UEIPv4                          string   `json:"ue_ipv4,omitempty"`
+	UEIPv6                          string   `json:"ue_ipv6,omitempty"`
+	IPv6PrefixLength                uint8    `json:"ipv6_prefix_length,omitempty"`
+	NetworkPDNType                  uint8    `json:"network_pdn_type,omitempty"`
 	SGWU_TEID                       uint32   `json:"sgw_u_teid,omitempty"`
 	SGWU_IP                         string   `json:"sgw_u_ip,omitempty"`
 	SGWC_TEID                       uint32   `json:"sgw_c_teid,omitempty"`
@@ -157,6 +162,8 @@ func (s *Server) ueEntryLocked(ue *uecontext.Context) UEEntry {
 		EncAlg:                     ue.EncAlg,
 		APNs:                       append([]string(nil), ue.SubscriberAPNs...),
 		DefaultEBI:                 ue.DefaultEBI,
+		IPv6PrefixLength:           ue.IPv6PrefixLength,
+		NetworkPDNType:             ue.NetworkPDNType,
 		SGWU_TEID:                  ue.SGWU_TEID,
 		SGWC_TEID:                  ue.SGWC_TEID,
 		ENBU_TEID:                  ue.ENBU_TEID,
@@ -197,6 +204,9 @@ func (s *Server) ueEntryLocked(ue *uecontext.Context) UEEntry {
 	}
 	if ue.UEIPv4 != nil {
 		entry.UEIPv4 = ue.UEIPv4.String()
+	}
+	if ue.UEIPv6 != nil {
+		entry.UEIPv6 = ue.UEIPv6.String()
 	}
 	if ue.SGWU_IP != nil {
 		entry.SGWU_IP = ue.SGWU_IP.String()

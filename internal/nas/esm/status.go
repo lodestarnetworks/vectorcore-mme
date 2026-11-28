@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package esm
 
 import "fmt"
@@ -37,6 +39,8 @@ func CauseName(cause uint8) string {
 		return "Request rejected, unspecified"
 	case ESMCauseServiceOptionNotSupported:
 		return "Service option not supported"
+	case ESMCauseServiceOptionNotSubscribed:
+		return "Requested service option not subscribed"
 	case ESMCauseRegularDeactivation:
 		return "Regular deactivation"
 	case 0x2F:

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package pdu
 
 import "github.com/vectorcore/mme/internal/asn1/aper"
@@ -109,10 +111,10 @@ const (
 	IEServedGUMMEIs                             uint16 = 105
 	IESubscriberProfileIDforRFP                 uint16 = 106 // Subscriber Profile ID for RAT/Frequency priority (TS 36.413 §9.2.1.39)
 	IEUESecurityCapabilities                    uint16 = 107
-	IESecurityContext                           uint16 = 119
+	IESecurityContext                           uint16 = 40
 	IERRCEstablishmentCause                     uint16 = 134
 	IEDefaultPagingDRX                          uint16 = 137
-	IECSG_ID                                    uint16 = 127
+	IECSG_ID                                    uint16 = 145
 	IECSGMembershipStatus                       uint16 = 146
 	IECGI                                       uint16 = 100
 	IEGUMMEI                                    uint16 = 75
@@ -128,47 +130,34 @@ const (
 	IEUEIdentityIndexValue                      uint16 = 80  // UE Identity Index Value (10-bit BIT STRING)
 	IECNDomain                                  uint16 = 109 // CN Domain (mandatory in Paging; ps or cs)
 	IECSFallbackIndicator                       uint16 = 108 // CS Fallback Indicator (Initial Context Setup / UE Context Modification)
-	IEERABToBeSwitchedInUplinkList              uint16 = 22  // Path Switch Request: uplink E-RAB list
-	IEERABToBeModifiedListBearerModInd          uint16 = 199
-	IEERABToBeModifiedItemBearerModInd          uint16 = 200
-	IEERABNotToBeModifiedListBearerModInd       uint16 = 201
-	IEERABNotToBeModifiedItemBearerModInd       uint16 = 202
-	IEERABModifyListBearerModConf               uint16 = 203
-	IEERABModifyItemBearerModConf               uint16 = 204
-	IEERABFailedToModifyListBearerModConf       uint16 = 205
-	IEERABToBeReleasedListBearerModConf         uint16 = 210
-	IELPPaPDU                                   uint16 = 147
-	IERoutingID                                 uint16 = 148
-	IEHandoverRestrictionList                   uint16 = 41  // Handover Restriction List (TS 36.413 §9.2.1.22; Initial Context Setup Request, optional)
-	IEENBStatusTransferTransparentContainer     uint16 = 90  // eNB Status Transfer Transparent Container (eNB/MME Status Transfer, PDCP SN/HFN relay)
-	IELTEMIndication                            uint16 = 272 // LTE-M Indication (TS 36.413 §9.2.1.135; UE Capability Info Indication, optional)
-
-	// Optional Initial UE Message IEs (TS 36.413 §9.1.7.1)
-	IECellAccessMode                          uint16 = 145
-	IEGWTransportLayerAddress                 uint16 = 155
-	IERelayNodeIndicator                      uint16 = 160
-	IEGUMMEIType                              uint16 = 170
-	IETunnelInformationForBBF                 uint16 = 176
-	IESIPTOLGWTransportLayerAddress           uint16 = 184
-	IELHNID                                   uint16 = 186
-	IEMMEGroupID                              uint16 = 223
-	IEUEUsageType                             uint16 = 230
-	IECEModeBSupportIndicator                 uint16 = 242
-	IEDCNID                                   uint16 = 246
-	IECoverageLevel                           uint16 = 250
-	IEUEApplicationLayerMeasurementCapability uint16 = 263
-	IEEDTSession                              uint16 = 281
-	IEIABNodeIndication                       uint16 = 302
-	IELTENTNTAIInformation                    uint16 = 339
-	IECoarseUELocationRequested               uint16 = 353
+	IESourceMMEUES1APID                         uint16 = 88
+	IEERABToBeSwitchedInDownlinkList            uint16 = 22
+	IEERABToBeSwitchedInDownlinkItem            uint16 = 23
+	// Deprecated: the legacy name denotes the downlink list in Path Switch Request.
+	IEERABToBeSwitchedInUplinkList          uint16 = IEERABToBeSwitchedInDownlinkList
+	IESONConfigurationTransferECT           uint16 = 129
+	IESONConfigurationTransferMCT           uint16 = 130
+	IEERABToBeModifiedListBearerModInd      uint16 = 199
+	IEERABToBeModifiedItemBearerModInd      uint16 = 200
+	IEERABNotToBeModifiedListBearerModInd   uint16 = 201
+	IEERABNotToBeModifiedItemBearerModInd   uint16 = 202
+	IEERABModifyListBearerModConf           uint16 = 203
+	IEERABModifyItemBearerModConf           uint16 = 204
+	IEERABFailedToModifyListBearerModConf   uint16 = 205
+	IEERABToBeReleasedListBearerModConf     uint16 = 210
+	IELPPaPDU                               uint16 = 147
+	IERoutingID                             uint16 = 148
+	IEHandoverRestrictionList               uint16 = 41  // Handover Restriction List (TS 36.413 §9.2.1.22; Initial Context Setup Request, optional)
+	IEENBStatusTransferTransparentContainer uint16 = 90  // eNB Status Transfer Transparent Container (eNB/MME Status Transfer, PDCP SN/HFN relay)
+	IELTEMIndication                        uint16 = 272 // LTE-M Indication (TS 36.413 §9.2.1.135; UE Capability Info Indication, optional)
 
 	// S1 Handover IEs (TS 36.413 Annex A)
 	IEERABToBeSetupListHOReq             uint16 = 53  // HandoverRequest: E-RAB list outer
 	IEERABToBeSetupItemHOReq             uint16 = 27  // HandoverRequest: E-RAB item
 	IEERABAdmittedList                   uint16 = 18  // HandoverRequestAck: admitted list
 	IEERABAdmittedItem                   uint16 = 20  // HandoverRequestAck: admitted item
-	IETargetToSourceTransparentContainer uint16 = 123 // HandoverRequestAck/Command: RRC container
-	IESourceToTargetTransparentContainer uint16 = 104 // HandoverRequired/Request: RRC container
+	IETargetToSourceTransparentContainer uint16 = 127 // HandoverRequestAck/Command: RRC container
+	IESourceToTargetTransparentContainer uint16 = 96  // HandoverRequired/Request: RRC container (same value as IESTMSI)
 )
 
 // PDUType represents the S1AP PDU choice.

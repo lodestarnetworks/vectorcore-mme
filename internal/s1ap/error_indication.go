@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -24,14 +26,31 @@ const (
 
 func (s *Server) sendErrorIndication(remoteAddr string, trigger *pdu.PDU, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8, items ...criticalityDiagnosticItem) {
 	ieList := make([]pdu.ProtocolIE, 0, 4)
-	if mmeUEID != 0 {
+	mmePresent, enbPresent := mmeUEID != 0, enbUEID != 0
+	if trigger != nil {
+		if triggerIEs, err := decodeProcedureIEsCompat(trigger.Value); err == nil {
+			for _, triggerIE := range triggerIEs {
+				switch triggerIE.ID {
+				case pdu.IEMMEUES1APID:
+					if id, err := ies.DecodeMMEUEApID(triggerIE.Value); err == nil && id == mmeUEID {
+						mmePresent = true
+					}
+				case pdu.IEENBS1APID:
+					if id, err := ies.DecodeENBUEApID(triggerIE.Value); err == nil && id == enbUEID {
+						enbPresent = true
+					}
+				}
+			}
+		}
+	}
+	if mmePresent {
 		ieList = append(ieList, pdu.ProtocolIE{
 			ID:          pdu.IEMMEUES1APID,
 			Criticality: aper.CriticalityIgnore,
 			Value:       ies.EncodeMMEUEApID(mmeUEID),
 		})
 	}
-	if enbUEID != 0 {
+	if enbPresent {
 		ieList = append(ieList, pdu.ProtocolIE{
 			ID:          pdu.IEENBS1APID,
 			Criticality: aper.CriticalityIgnore,
@@ -60,7 +79,7 @@ func (s *Server) sendErrorIndication(remoteAddr string, trigger *pdu.PDU, mmeUEI
 		zap.Uint8("cause", cause),
 		zap.String("cause_name", ies.CauseName(group, cause)),
 		zap.String("s1ap_hex", hex.EncodeToString(msg)))
-	if err := s.sendToAddr(remoteAddr, msg); err != nil {
+	if err := s.sendToAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, trigger), msg); err != nil {
 		s.log.Warn("s1ap: ErrorIndication send failed", zap.String("remote", remoteAddr), zap.Error(err))
 		return
 	}

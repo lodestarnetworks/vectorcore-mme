@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import "fmt"
@@ -28,6 +30,7 @@ type TAUAcceptParams struct {
 	GUTI                     *GUTI
 	EPSBearerStatus          *EPSBearerContextStatus
 	EPSNetworkFeatureSupport *EPSNetworkFeatureSupport
+	EmergencyNumberListIE    []byte
 	LAI                      *LAI
 	// NewTMSI is a VLR-assigned TMSI relayed to the UE via the "MS identity"
 	// IE (TS 29.118 §5.2.2.3). Only meaningful alongside LAI.
@@ -44,6 +47,7 @@ type TAUAccept struct {
 	GUTI                     *GUTI
 	EPSBearerStatus          *EPSBearerContextStatus
 	EPSNetworkFeatureSupport *EPSNetworkFeatureSupport
+	EmergencyNumberList      []EmergencyNumber
 	LAI                      *LAI
 	NewTMSI                  *uint32
 	AdditionalUpdateResult   *uint8
@@ -320,6 +324,10 @@ func EncodeTAUAcceptWithParams(params TAUAcceptParams) []byte {
 		b = append(b, 0x59, *params.T3423)
 	}
 
+	if len(params.EmergencyNumberListIE) > 0 {
+		b = append(b, params.EmergencyNumberListIE...)
+	}
+
 	if params.EPSNetworkFeatureSupport != nil {
 		b = append(b, EncodeEPSNetworkFeatureSupport(*params.EPSNetworkFeatureSupport)...)
 	}
@@ -453,6 +461,20 @@ func DecodeTAUAccept(data []byte) (*TAUAccept, error) {
 				return nil, fmt.Errorf("emm: TAU Accept truncated T3423")
 			}
 			offset++
+		case 0x34: // Emergency number list (TLV)
+			if offset >= len(data) {
+				return nil, fmt.Errorf("emm: TAU Accept truncated Emergency number list length")
+			}
+			l := int(data[offset])
+			if offset+1+l > len(data) {
+				return nil, fmt.Errorf("emm: TAU Accept truncated Emergency number list")
+			}
+			numbers, err := DecodeEmergencyNumberList(data[offset-1 : offset+1+l])
+			if err != nil {
+				return nil, err
+			}
+			out.EmergencyNumberList = numbers
+			offset += 1 + l
 		case 0x64: // EPS network feature support
 			if offset >= len(data) {
 				return nil, fmt.Errorf("emm: TAU Accept truncated EPS network feature support length")
@@ -463,7 +485,8 @@ func DecodeTAUAccept(data []byte) (*TAUAccept, error) {
 				return nil, fmt.Errorf("emm: TAU Accept invalid EPS network feature support length %d", l)
 			}
 			out.EPSNetworkFeatureSupport = &EPSNetworkFeatureSupport{
-				IMSVoiceOverPSSessionInS1Mode: data[offset]&0x01 != 0,
+				IMSVoiceOverPSSessionInS1Mode:   data[offset]&0x01 != 0,
+				EmergencyBearerServicesInS1Mode: data[offset]&0x02 != 0,
 			}
 			if l >= 2 {
 				out.EPSNetworkFeatureSupport.RestrictDCNR = data[offset+1]&0x20 != 0

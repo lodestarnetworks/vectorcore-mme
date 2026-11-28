@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -34,6 +36,10 @@ func imsModifyBearerSettleTimerName(ebi uint8) string {
 	return fmt.Sprintf("IMSModifyBearerSettle:%d", ebi)
 }
 
+func imsModifyBearerRetryTimerName(ebi uint8) string {
+	return fmt.Sprintf("IMSModifyBearerRetry:%d", ebi)
+}
+
 func imsInitialERABAggregationTimerName(ebi uint8) string {
 	return fmt.Sprintf("IMSInitialERABAggregation:%d", ebi)
 }
@@ -47,7 +53,13 @@ type ERABSetupItem struct {
 	BearerQoS               []byte
 	SGWS1UIPv4              net.IP
 	SGWS1UTEID              uint32
-	NASPDU                  []byte
+	// PlainNASPDU is accepted only by the live send wrapper. It is freshly
+	// protected under the per-UE dispatch owner and is never passed to the
+	// wire encoder.
+	PlainNASPDU []byte
+	// NASPDU is wire-ready protected NAS. Pure BuildERABSetupRequest callers
+	// (not production send paths) populate this field directly.
+	NASPDU []byte
 }
 
 type ERABSetupResult struct {
@@ -72,7 +84,7 @@ type initialIMSBearerSetupPlan struct {
 	Trigger        string
 }
 
-func defaultIMSERABSetupItem(pdn *uecontext.PDNContext, nasPDU []byte) ERABSetupItem {
+func defaultIMSERABSetupItem(pdn *uecontext.PDNContext, plainNAS []byte) ERABSetupItem {
 	return ERABSetupItem{
 		EBI:                     pdn.DefaultEBI,
 		QCI:                     pdn.QCI,
@@ -81,31 +93,29 @@ func defaultIMSERABSetupItem(pdn *uecontext.PDNContext, nasPDU []byte) ERABSetup
 		PreemptionVulnerability: pdn.PreemptionVulnerability,
 		SGWS1UIPv4:              append(net.IP(nil), pdn.SGWU_IP...),
 		SGWS1UTEID:              pdn.SGWU_TEID,
-		NASPDU:                  append([]byte(nil), nasPDU...),
+		PlainNASPDU:             append([]byte(nil), plainNAS...),
 	}
 }
 
 // stageInitialIMSDefaultERABActivation starts a short, bounded procedure
-// window for an initial linked Create Bearer Request. NAS COUNT is consumed
-// when the activation is staged, so any dedicated NAS PDUs built during the
-// window use the next count values.
-func (s *Server) stageInitialIMSDefaultERABActivation(ue *uecontext.Context, pdn *uecontext.PDNContext, plain, protected []byte, log *zap.Logger) {
+// window for an initial linked Create Bearer Request. It stores only immutable
+// plaintext; NAS COUNT is not reserved until the resulting S1AP message reaches
+// the exact per-UE dispatch/FIFO boundary.
+func (s *Server) stageInitialIMSDefaultERABActivation(ue *uecontext.Context, pdn *uecontext.PDNContext, plain []byte, log *zap.Logger) {
 	if ue == nil || pdn == nil {
 		return
 	}
 	ue.Lock()
 	pdn.InitialERABAggregationPending = true
-	pdn.InitialERABActivationNAS = append([]byte(nil), protected...)
+	pdn.InitialERABActivationNAS = nil
 	pdn.ActivationPlainNAS = append([]byte(nil), plain...)
 	pdn.State = "initial-erab-aggregation-pending"
 	pdn.InitialERABAggregationGeneration++
 	generation := pdn.InitialERABAggregationGeneration
-	ue.DLNASCount.Increment()
-	ue.LastDownlinkNASMessage = "Activate Default EPS Bearer Context Request"
 	mmeUEID := ue.MMEUES1APID
 	ebi := pdn.DefaultEBI
 	ue.StartTimer(imsInitialERABAggregationTimerName(ebi), imsInitialERABAggregationWindow, func() {
-		s.flushInitialIMSDefaultERABActivation(mmeUEID, ebi, generation)
+		s.flushInitialIMSDefaultERABActivationOwned(mmeUEID, ue, ebi, generation)
 	})
 	plan, err := s.maybeFlushInitialIMSBearerSetupLocked(ue, pdn, "create-session-response", false)
 	ue.Unlock()
@@ -143,8 +153,8 @@ func (s *Server) maybeFlushInitialIMSBearerSetupLocked(ue *uecontext.Context, pd
 		return nil, nil
 	}
 
-	nasPDU := append([]byte(nil), pdn.InitialERABActivationNAS...)
-	items := []ERABSetupItem{defaultIMSERABSetupItem(pdn, nasPDU)}
+	plainNAS := append([]byte(nil), pdn.ActivationPlainNAS...)
+	items := []ERABSetupItem{defaultIMSERABSetupItem(pdn, plainNAS)}
 	plan := &initialIMSBearerSetupPlan{
 		MMEUEID:    ue.MMEUES1APID,
 		Generation: pdn.InitialERABAggregationGeneration,
@@ -199,41 +209,6 @@ func (s *Server) dispatchInitialIMSBearerSetup(plan *initialIMSBearerSetupPlan) 
 		return
 	}
 	s.log.Info("s1ap: initial IMS E-RAB Setup Request sent", zap.Uint32("mme_ue_id", plan.MMEUEID), zap.Uint8s("erab_ebis", ebis), zap.String("mode", mode), zap.String("trigger", plan.Trigger), zap.Uint64("aggregation_generation", plan.Generation), zap.String("linked_create_bearer_transaction_id", plan.TransactionID))
-	s.onInitialIMSERABSetupTransmitted(plan.MMEUEID, plan.Items, plan.TransactionKey, plan.TransactionID)
-	if plan.Aggregated {
-		if ue, ok := s.ueManager.GetByMMEID(plan.MMEUEID); ok {
-			ue.Lock()
-			if tx := ue.PendingBearerTransactions[plan.TransactionKey]; tx != nil && tx.ID == plan.TransactionID {
-				tx.CreateState = uecontext.CreateBearerWaitingResults
-				tx.State = string(tx.CreateState)
-			}
-			ue.Unlock()
-		}
-	}
-}
-
-// onInitialIMSERABSetupTransmitted is the single post-wire hook for both IMS
-// initial E-RAB send paths. It deliberately starts activation timers only
-// after SendERABSetupRequestTracked has succeeded.
-func (s *Server) onInitialIMSERABSetupTransmitted(mmeUEID uint32, items []ERABSetupItem, txKey, txID string) {
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
-	if !ok {
-		return
-	}
-	for _, item := range items {
-		if len(item.NASPDU) == 0 {
-			continue
-		}
-		if pdn := findPDNByEBI(ue, item.EBI); pdn != nil {
-			s.startDefaultT3485(ue, item.EBI, item.NASPDU)
-			continue
-		}
-		if txKey == "" {
-			continue
-		}
-		s.startDedicatedT3485(ue, txKey, item.EBI, item.NASPDU)
-	}
-	s.log.Info("s1ap: initial IMS activation timers armed", zap.Uint32("mme_ue_id", mmeUEID), zap.String("transaction_id", txID), zap.String("transaction_key", txKey))
 }
 
 func findPDNByEBI(ue *uecontext.Context, ebi uint8) *uecontext.PDNContext {
@@ -247,20 +222,33 @@ func (s *Server) flushInitialIMSDefaultERABActivation(mmeUEID uint32, ebi uint8,
 	if !ok {
 		return
 	}
-	ue.Lock()
-	var pdn *uecontext.PDNContext
-	for _, candidate := range ue.PDNs {
-		if candidate != nil && candidate.DefaultEBI == ebi {
-			pdn = candidate
-			break
-		}
+	s.flushInitialIMSDefaultERABActivationOwned(mmeUEID, ue, ebi, generation)
+}
+
+func (s *Server) flushInitialIMSDefaultERABActivationOwned(mmeUEID uint32, owner *uecontext.Context, ebi uint8, generation uint64) {
+	ue, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "ims-initial-erab-aggregation", func(candidate *uecontext.Context) bool {
+		pdn := findPDNByLinkedEBILocked(candidate, ebi)
+		return candidate == owner && pdn != nil && pdn.InitialERABAggregationPending &&
+			pdn.InitialERABAggregationGeneration == generation
+	})
+	if !ok {
+		return
 	}
-	if pdn == nil || !pdn.InitialERABAggregationPending || pdn.InitialERABAggregationGeneration != generation {
+	defer release()
+	s.s1ReplacementMu.Lock()
+	ue.Lock()
+	pdn := findPDNByLinkedEBILocked(ue, ebi)
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !indexedOK || indexed != ue || ue != owner || ue.S1BindingGeneration != bindingGeneration ||
+		ue.S1ResetPending || ue.S1TerminalRemovalPending || pdn == nil ||
+		!pdn.InitialERABAggregationPending || pdn.InitialERABAggregationGeneration != generation {
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		return
 	}
 	plan, err := s.maybeFlushInitialIMSBearerSetupLocked(ue, pdn, "aggregation-timer", true)
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 	if err != nil {
 		s.log.Warn("s1ap: failed to reconcile IMS aggregation timer", zap.Uint32("mme_ue_id", mmeUEID), zap.Uint8("ebi", ebi), zap.Error(err))
 		return
@@ -298,89 +286,83 @@ func (s *Server) SendERABSetupRequest(mmeUEID uint32, items []ERABSetupItem) err
 }
 
 func (s *Server) SendERABSetupRequestTracked(mmeUEID uint32, items []ERABSetupItem, procedureKind string, transactionID string) error {
+	if len(items) == 0 {
+		return fmt.Errorf("s1ap: E-RAB Setup Request requires at least one item")
+	}
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		return fmt.Errorf("s1ap: UE %d not found", mmeUEID)
 	}
-	ue.Lock()
-	enbAddr := ue.ENBGlobalID
-	enbS1APID := ue.ENBS1APID
-	bindingGeneration := ue.S1BindingGeneration
-	ue.Unlock()
-	if enbAddr == "" {
-		return fmt.Errorf("s1ap: UE %d has no active S1 binding", mmeUEID)
+	plains := make([][]byte, len(items))
+	ebis := make([]uint8, len(items))
+	for i, item := range items {
+		if len(item.PlainNASPDU) == 0 || len(item.NASPDU) != 0 {
+			return fmt.Errorf("s1ap: E-RAB %d live send requires plaintext NAS only", item.EBI)
+		}
+		plains[i] = append([]byte(nil), item.PlainNASPDU...)
+		ebis[i] = item.EBI
 	}
-	if transactionID != "" {
-		s.registerPendingERABProcedure(ue, transactionID, procedureKind, bindingGeneration, items)
-		defer func() {
-			if transactionID != "" {
-				ue.Lock()
-				if proc := ue.PendingERABProcedures[transactionID]; proc != nil && proc.S1BindingGeneration == bindingGeneration {
-					ue.Unlock()
-					return
-				}
-				ue.Unlock()
-			}
-		}()
-	}
-
 	effectiveAMBR := s.logEffectiveUEAMBR(ue, "erab-setup")
 	if effectiveAMBR.Downlink == 0 || effectiveAMBR.Uplink == 0 {
-		if transactionID != "" {
-			s.unregisterPendingERABProcedure(ue, transactionID)
-		}
 		return fmt.Errorf("s1ap: UE %d missing effective UE AMBR for E-RAB Setup (down=%d up=%d)", mmeUEID, effectiveAMBR.Downlink, effectiveAMBR.Uplink)
 	}
-	msg, erabValue, err := BuildERABSetupRequest(mmeUEID, enbS1APID, &UEAggregateMaximumBitrate{
-		Downlink: effectiveAMBR.Downlink,
-		Uplink:   effectiveAMBR.Uplink,
-	}, items)
+
+	err := s.sendProtectedS1APBatch(
+		mmeUEID,
+		ue,
+		"erab-setup-egress",
+		plains,
+		func(owner *uecontext.Context, protected [][]byte) (string, uint64, []byte, error) {
+			wireItems := make([]ERABSetupItem, len(items))
+			copy(wireItems, items)
+			for i := range wireItems {
+				wireItems[i].PlainNASPDU = nil
+				wireItems[i].NASPDU = append([]byte(nil), protected[i]...)
+			}
+			msg, _, buildErr := BuildERABSetupRequest(mmeUEID, owner.ENBS1APID, &UEAggregateMaximumBitrate{
+				Downlink: effectiveAMBR.Downlink,
+				Uplink:   effectiveAMBR.Uplink,
+			}, wireItems)
+			return owner.ENBGlobalID, owner.S1AssociationEpoch, msg, buildErr
+		},
+		func(owner *uecontext.Context, protected [][]byte) error {
+			if transactionID != "" {
+				if existing := owner.PendingERABProcedures[transactionID]; existing != nil {
+					return fmt.Errorf("E-RAB procedure %q already exists", transactionID)
+				}
+				s.registerPendingERABProcedureForEBIsLocked(owner, transactionID, procedureKind, owner.S1BindingGeneration, ebis)
+			}
+			for i, ebi := range ebis {
+				if pdn := findPDNByLinkedEBILocked(owner, ebi); pdn != nil {
+					pdn.ActivationNAS = append([]byte(nil), protected[i]...)
+					continue
+				}
+				_, tx := findPendingBearerTransactionByIDLocked(owner, transactionID)
+				if tx != nil {
+					if bearer := tx.Bearers[ebi]; bearer != nil {
+						bearer.ActivationNAS = append([]byte(nil), protected[i]...)
+						bearer.State = "nas-admitted"
+					}
+				}
+			}
+			return nil
+		},
+		func(owner *uecontext.Context, protected [][]byte) error {
+			owner.LastDownlinkNASMessage = "Activate EPS Bearer Context Request"
+			return s.commitInitialERABActivationTimersLocked(owner, transactionID, ebis, protected)
+		},
+	)
 	if err != nil {
-		if transactionID != "" {
+		if admitted, classified := associationWriteOutcome(err); !classified || !admitted {
 			s.unregisterPendingERABProcedure(ue, transactionID)
 		}
 		return err
 	}
-	for _, item := range items {
-		fields := []zap.Field{
-			zap.Uint32("mme_ue_id", mmeUEID),
-			zap.Uint32("enb_ue_id", enbS1APID),
-			zap.Uint64("s1_binding_generation", bindingGeneration),
-			zap.Uint8("ebi", item.EBI),
-			zap.Uint8("qci", item.QCI),
-			zap.Uint8("arp", item.ARPPriority),
-			zap.String("sgw_s1u_ip", item.SGWS1UIPv4.String()),
-			zap.Uint32("sgw_s1u_teid", item.SGWS1UTEID),
-			zap.Bool("nas_pdu_present", len(item.NASPDU) > 0),
-			zap.Int("nas_pdu_len", len(item.NASPDU)),
-		}
-		if gbr, present := deriveGBRQosInformation(item.QCI, item.BearerQoS); present {
-			encoded, decoded, roundTripOK := encodeAndDecodeERABGBRQoSForDebug(gbr)
-			fields = append(fields,
-				zap.Uint64("max_dl_bps", gbr.MaxBitrateDL),
-				zap.Uint64("max_ul_bps", gbr.MaxBitrateUL),
-				zap.Uint64("gbr_dl_bps", gbr.GuaranteedBitrateDL),
-				zap.Uint64("gbr_ul_bps", gbr.GuaranteedBitrateUL),
-				zap.String("encoded_gbr_qos_bits_hex", hex.EncodeToString(encoded)),
-				zap.Uint64("decoded_max_dl_bps", decoded.MaxBitrateDL),
-				zap.Uint64("decoded_max_ul_bps", decoded.MaxBitrateUL),
-				zap.Uint64("decoded_gbr_dl_bps", decoded.GuaranteedBitrateDL),
-				zap.Uint64("decoded_gbr_ul_bps", decoded.GuaranteedBitrateUL),
-				zap.Bool("gbr_qos_round_trip_ok", roundTripOK),
-			)
-		}
-		s.log.Debug("s1ap: E-RAB Setup Request item", fields...)
-	}
-	s.log.Debug("s1ap: E-RAB Setup Request encoded",
+	s.log.Debug("s1ap: E-RAB Setup Request sent with freshly protected NAS",
 		zap.Uint32("mme_ue_id", mmeUEID),
-		zap.String("erab_setup_list_hex", hex.EncodeToString(erabValue)),
-		zap.String("s1ap_hex", hex.EncodeToString(msg)))
-	if err := s.sendToAddr(enbAddr, msg); err != nil {
-		if transactionID != "" {
-			s.unregisterPendingERABProcedure(ue, transactionID)
-		}
-		return err
-	}
+		zap.String("transaction_id", transactionID),
+		zap.Uint8s("erab_ebis", ebis),
+		zap.Int("nas_pdu_count", len(plains)))
 	return nil
 }
 
@@ -462,7 +444,7 @@ func encodeERABSetupItemBody(item ERABSetupItem) []byte {
 	if arp == 0 {
 		arp = 8
 	}
-	gbrInfo, gbrPresent := deriveGBRQosInformation(qci, item.BearerQoS)
+	gbrInfo, gbrPresent := deriveGBRQosInformation(item.BearerQoS)
 
 	w := aper.NewBitWriter()
 
@@ -533,10 +515,8 @@ type erabGBRQosInformation struct {
 	GuaranteedBitrateUL uint64
 }
 
-// deriveGBRQosInformation returns the E-RAB GBR-QosInformation, which TS
-// 36.413 §9.2.1.15 applies to GBR bearers only: none for a non-GBR QCI.
-func deriveGBRQosInformation(qci uint8, bearerQoS []byte) (erabGBRQosInformation, bool) {
-	if gtpv2.IsNonGBRQCI(qci) || len(bearerQoS) < 22 {
+func deriveGBRQosInformation(bearerQoS []byte) (erabGBRQosInformation, bool) {
+	if len(bearerQoS) < 22 {
 		return erabGBRQosInformation{}, false
 	}
 	info := erabGBRQosInformation{
@@ -858,10 +838,11 @@ func (s *Server) handleERABSetupResponse(remoteAddr string, p *pdu.PDU, raw []by
 		zap.String("remote", remoteAddr),
 		zap.Uint32("mme_ue_id", resp.MMEUEID),
 		zap.Uint32("enb_ue_id", resp.ENBUEID))
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, resp.MMEUEID, resp.ENBUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 	ue.Lock()
 	pendingIDs, expectedEBIs, bindingGeneration := pendingERABDiagnosticsLocked(ue)
 	ue.Unlock()
@@ -1135,20 +1116,15 @@ func (s *Server) maybeAdvanceDefaultBearer(ue *uecontext.Context, ebi uint8, tri
 	s.sendIMSModifyBearerNow(ue, ebi, trigger, log)
 }
 
-func (s *Server) startIMSModifyBearerTimer(ue *uecontext.Context, ebi uint8) {
-	if ue == nil || ebi == 0 {
-		return
-	}
-	timerName := imsModifyBearerTimerName(ebi)
-	ue.Lock()
-	mmeUEID := ue.MMEUES1APID
-	ue.StartTimer(timerName, imsModifyBearerTimeout, func() {
-		s.onIMSModifyBearerTimeout(mmeUEID, ebi)
-	})
-	ue.Unlock()
+func (s *Server) startIMSModifyBearerTimer(ue *uecontext.Context, ebi uint8, correlationID string) {
+	// The S11 client owns the exact retry envelope and produces the only
+	// timeout callback allowed to retire this access owner. A second outer
+	// timer cannot cancel/join the S11 monitor and could otherwise expose BBM
+	// before a delayed retransmission.
 }
 
 func (s *Server) sendIMSModifyBearerNow(ue *uecontext.Context, ebi uint8, trigger string, log *zap.Logger) {
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
 	var target *uecontext.PDNContext
 	for _, pdn := range ue.PDNs {
@@ -1157,13 +1133,11 @@ func (s *Server) sendIMSModifyBearerNow(ue *uecontext.Context, ebi uint8, trigge
 			break
 		}
 	}
-	if target == nil || !target.NASAccepted || !target.ERABEstablished || target.ModifyBearerSent || target.ModifyBearerAccepted || target.ModifyBearerFailed {
+	if s.s1Replacements[ue] != nil || target == nil || !target.NASAccepted || !target.ERABEstablished || target.ModifyBearerSent || target.ModifyBearerAccepted || target.ModifyBearerFailed {
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		return
 	}
-	target.ModifyBearerDeferred = false
-	target.ModifyBearerSent = true
-	target.State = "modify-bearer-pending"
 	mmeUEID := ue.MMEUES1APID
 	mbr := &gtpv2.ModifyBearerRequest{
 		SGWAddress:            target.SGWAddress,
@@ -1174,11 +1148,23 @@ func (s *Server) sendIMSModifyBearerNow(ue *uecontext.Context, ebi uint8, trigge
 		RATType:               gtpv2.RATTypeEUTRAN,
 		IncludeIndicationCRSI: true,
 		OmitRATType:           true,
+		ExpectedMMES11TEID:    target.LocalS11TEID,
 	}
+	owner, ownerErr := s.publishAccessModifyBearerLocked(ue, target, mbr)
+	if ownerErr != nil {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		log.Debug("s1ap: IMS Modify Bearer not admitted", zap.Uint8("ebi", ebi), zap.Error(ownerErr))
+		return
+	}
+	target.ModifyBearerDeferred = false
+	target.ModifyBearerSent = true
+	target.State = "modify-bearer-pending"
 	apn := target.APN
 	imsi := ue.IMSI
 	ue.StopTimer(imsModifyBearerSettleTimerName(ebi))
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
 	log.Debug("s1ap: sending IMS S11 Modify Bearer Request",
 		zap.String("imsi", imsi),
@@ -1189,21 +1175,14 @@ func (s *Server) sendIMSModifyBearerNow(ue *uecontext.Context, ebi uint8, trigge
 		zap.String("sequence_number", "allocated-in-s11-client"),
 		zap.Uint32("enb_s1u_teid", mbr.ENBU_TEID),
 		zap.String("enb_s1u_ipv4", mbr.ENBU_IP.String()),
+		zap.String("correlation_id", owner.CorrelationID),
 		zap.String("trigger", trigger))
 	if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
 		log.Warn("s1ap: IMS SendMBR failed", zap.String("apn", apn), zap.Uint8("ebi", ebi), zap.Error(err))
-		ue.Lock()
-		if current := findPDNByLinkedEBILocked(ue, ebi); current != nil {
-			current.ModifyBearerDeferred = false
-			current.ModifyBearerSent = false
-			current.ModifyBearerFailed = true
-			current.State = "modify-bearer-failed"
-		}
-		ue.Unlock()
-		s.failPendingCreateBearersForLinkedEBI(ue, ebi, gtpv2.CauseRequestRejected, "modify_bearer_send_failed")
+		s.HandleMBRResult(mmeUEID, owner.CorrelationID, nil, err)
 		return
 	}
-	s.startIMSModifyBearerTimer(ue, ebi)
+	s.startIMSModifyBearerTimer(ue, ebi, owner.CorrelationID)
 }
 
 func (s *Server) onIMSModifyBearerSettleTimeout(mmeUEID uint32, ebi uint8) {
@@ -1211,22 +1190,52 @@ func (s *Server) onIMSModifyBearerSettleTimeout(mmeUEID uint32, ebi uint8) {
 	if !ok {
 		return
 	}
-
 	ue.Lock()
 	target := findPDNByLinkedEBILocked(ue, ebi)
-	if target == nil || !target.ModifyBearerDeferred || target.ModifyBearerSent || target.ModifyBearerAccepted || target.ModifyBearerFailed {
-		ue.StopTimer(imsModifyBearerSettleTimerName(ebi))
-		ue.Unlock()
+	var generation uint64
+	if target != nil {
+		generation = target.ModifyBearerGeneration
+	}
+	ue.Unlock()
+	s.onIMSModifyBearerSettleTimeoutOwned(mmeUEID, ue, ebi, generation)
+}
+
+func (s *Server) onIMSModifyBearerSettleTimeoutOwned(mmeUEID uint32, owner *uecontext.Context, ebi uint8, generation uint64) {
+	ue, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeUEID, "ims-modify-bearer-settle", func(candidate *uecontext.Context) bool {
+		target := findPDNByLinkedEBILocked(candidate, ebi)
+		return candidate == owner && target != nil && target.ModifyBearerGeneration == generation &&
+			target.ModifyBearerDeferred && !target.ModifyBearerSent && !target.ModifyBearerAccepted && !target.ModifyBearerFailed
+	})
+	if !ok {
 		return
 	}
+	defer release()
+	ue.S1ProcedureDispatchMu.Lock()
+	defer ue.S1ProcedureDispatchMu.Unlock()
+	s.s1ReplacementMu.Lock()
+	ue.Lock()
+	target := findPDNByLinkedEBILocked(ue, ebi)
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	valid := indexedOK && indexed == ue && ue == owner && ue.S1BindingGeneration == bindingGeneration &&
+		!ue.S1ResetPending && !ue.S1TerminalRemovalPending && target != nil &&
+		target.ModifyBearerGeneration == generation && target.ModifyBearerDeferred &&
+		!target.ModifyBearerSent && !target.ModifyBearerAccepted && !target.ModifyBearerFailed
+	if !valid {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return
+	}
+	ue.StopTimer(imsModifyBearerSettleTimerName(ebi))
 	if hasPendingCreateBearerForLinkedEBILocked(ue, ebi) {
 		imsi := ue.IMSI
 		apn := target.APN
-		ue.StopTimer(imsModifyBearerSettleTimerName(ebi))
+		target.ModifyBearerGeneration++
+		nextGeneration := target.ModifyBearerGeneration
 		ue.StartTimer(imsModifyBearerSettleTimerName(ebi), imsModifyBearerSettleDelay, func() {
-			s.onIMSModifyBearerSettleTimeout(mmeUEID, ebi)
+			s.onIMSModifyBearerSettleTimeoutOwned(mmeUEID, owner, ebi, nextGeneration)
 		})
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		s.log.Info("s1ap: IMS Modify Bearer settle delayed by additional linked Create Bearer activity",
 			zap.Uint32("mme_ue_id", mmeUEID),
 			zap.String("imsi", imsi),
@@ -1235,89 +1244,13 @@ func (s *Server) onIMSModifyBearerSettleTimeout(mmeUEID uint32, ebi uint8) {
 		return
 	}
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 	s.sendIMSModifyBearerNow(ue, ebi, "linked-bearer-settled", s.log)
 }
 
-func (s *Server) onIMSModifyBearerTimeout(mmeUEID uint32, ebi uint8) {
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
-	if !ok {
-		return
-	}
-
-	ue.Lock()
-	var target *uecontext.PDNContext
-	for _, pdn := range ue.PDNs {
-		if pdn != nil && pdn.DefaultEBI == ebi {
-			target = pdn
-			break
-		}
-	}
-	if target == nil || !target.ModifyBearerSent || target.ModifyBearerAccepted || target.ModifyBearerFailed || target.State != "modify-bearer-pending" {
-		ue.StopTimer(imsModifyBearerTimerName(ebi))
-		ue.Unlock()
-		return
-	}
-
-	apn := target.APN
-	imsi := ue.IMSI
-	sgwAddr := target.SGWAddress
-	sgwcTEID := target.SGWC_TEID
-	enbTEID := target.ENBU_TEID
-	enbIP := append(net.IP(nil), target.ENBU_IP...)
-	fallbackSent := target.ModifyBearerFallbackSent
-
-	if !fallbackSent && sgwcTEID != 0 && enbTEID != 0 && enbIP != nil {
-		target.ModifyBearerFallbackSent = true
-		ue.StopTimer(imsModifyBearerTimerName(ebi))
-		ue.StartTimer(imsModifyBearerTimerName(ebi), imsModifyBearerTimeout, func() {
-			s.onIMSModifyBearerTimeout(mmeUEID, ebi)
-		})
-		ue.Unlock()
-
-		s.log.Warn("s1ap: IMS Modify Bearer timeout; sending standalone fallback MBR",
-			zap.Uint32("mme_ue_id", mmeUEID),
-			zap.String("imsi", imsi),
-			zap.String("apn", apn),
-			zap.Uint8("ebi", ebi))
-		if err := s.s11.SendMBR(mmeUEID, &gtpv2.ModifyBearerRequest{
-			SGWAddress:            sgwAddr,
-			SGWC_TEID:             sgwcTEID,
-			EBI:                   ebi,
-			ENBU_TEID:             enbTEID,
-			ENBU_IP:               enbIP,
-			RATType:               gtpv2.RATTypeEUTRAN,
-			IncludeIndicationCRSI: true,
-			OmitRATType:           true,
-		}); err != nil {
-			ue.Lock()
-			if current := findPDNByLinkedEBILocked(ue, ebi); current != nil && current.State == "modify-bearer-pending" {
-				current.ModifyBearerFailed = true
-				current.State = "modify-bearer-failed"
-			}
-			ue.StopTimer(imsModifyBearerTimerName(ebi))
-			ue.Unlock()
-			s.log.Warn("s1ap: standalone IMS fallback MBR send failed",
-				zap.Uint32("mme_ue_id", mmeUEID),
-				zap.String("imsi", imsi),
-				zap.String("apn", apn),
-				zap.Uint8("ebi", ebi),
-				zap.Error(err))
-			s.failPendingCreateBearersForLinkedEBI(ue, ebi, gtpv2.CauseRequestRejected, "modify_bearer_fallback_send_failed")
-		}
-		return
-	}
-
-	target.ModifyBearerFailed = true
-	target.State = "modify-bearer-failed"
-	ue.StopTimer(imsModifyBearerTimerName(ebi))
-	ue.Unlock()
-
-	s.log.Warn("s1ap: IMS Modify Bearer timed out after fallback",
-		zap.Uint32("mme_ue_id", mmeUEID),
-		zap.String("imsi", imsi),
-		zap.String("apn", apn),
-		zap.Uint8("ebi", ebi))
-	s.failPendingCreateBearersForLinkedEBI(ue, ebi, gtpv2.CauseRequestRejected, "modify_bearer_timeout")
+func (s *Server) onIMSModifyBearerTimeout(mmeUEID uint32, ebi uint8, correlationID string) {
+	// Kept as a compatibility no-op for restored timer names. Only the exact
+	// S11 monitor callback may consume the immutable owner.
 }
 
 func hasPendingCreateBearerForLinkedEBILocked(ue *uecontext.Context, linkedEBI uint8) bool {
@@ -1341,6 +1274,10 @@ func (s *Server) registerPendingERABProcedure(ue *uecontext.Context, transaction
 func (s *Server) registerPendingERABProcedureForEBIs(ue *uecontext.Context, transactionID string, procedureKind string, bindingGeneration uint64, ebis []uint8) {
 	ue.Lock()
 	defer ue.Unlock()
+	s.registerPendingERABProcedureForEBIsLocked(ue, transactionID, procedureKind, bindingGeneration, ebis)
+}
+
+func (s *Server) registerPendingERABProcedureForEBIsLocked(ue *uecontext.Context, transactionID string, procedureKind string, bindingGeneration uint64, ebis []uint8) {
 	if ue.PendingERABProcedures == nil {
 		ue.PendingERABProcedures = make(map[string]*uecontext.PendingERABProcedure)
 	}

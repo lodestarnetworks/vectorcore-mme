@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -17,6 +19,7 @@ import (
 
 func (s *Server) handleENBConfigurationUpdate(remoteAddr string, p *pdu.PDU, ieList []pdu.ProtocolIE) {
 	log := s.log.With(zap.String("remote", remoteAddr), zap.String("procedure", "ENBConfigurationUpdate"))
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 
 	var enbName string
 	var supportedTAs []SupportedTA
@@ -97,8 +100,9 @@ func (s *Server) handleENBConfigurationUpdate(remoteAddr string, p *pdu.PDU, ieL
 	}()
 
 	resp := pdu.BuildSuccessfulOutcome(pdu.ProcENBConfigurationUpdate, aper.CriticalityReject, nil)
-	if err := s.sendToAddr(remoteAddr, resp); err != nil {
+	if err := s.sendToAssociation(remoteAddr, associationEpoch, resp); err != nil {
 		log.Warn("s1ap: ENBConfigurationUpdate acknowledge send failed", zap.Error(err))
+		_ = s.closeS1Association(remoteAddr, associationEpoch)
 		return
 	}
 	log.Info("s1ap: ENB Configuration Update acknowledged",
@@ -134,6 +138,11 @@ func (s *Server) sendENBConfigurationUpdateFailure(remoteAddr string, trigger *p
 		})
 	}
 	msg := pdu.BuildUnsuccessfulOutcome(pdu.ProcENBConfigurationUpdate, aper.CriticalityReject, ieList)
-	_ = s.sendToAddr(remoteAddr, msg)
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, trigger)
+	if err := s.sendToAssociation(remoteAddr, associationEpoch, msg); err != nil {
+		s.log.Warn("s1ap: ENBConfigurationUpdate failure submission failed",
+			zap.String("remote", remoteAddr), zap.Uint64("association_epoch", associationEpoch), zap.Error(err))
+		_ = s.closeS1Association(remoteAddr, associationEpoch)
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("ENBConfigurationUpdate", "inbound", "failure").Inc()
 }

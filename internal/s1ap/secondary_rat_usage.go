@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -15,7 +17,11 @@ import (
 // silently dropped as an unhandled procedure. The reported NR secondary-RAT
 // data volumes are not yet decoded in detail or relayed to the P-GW for
 // charging (see docs/VectorCore_MME_Development_Notes.md §3.7).
-func (s *Server) handleSecondaryRATDataUsageReport(remoteAddr string, ieList []pdu.ProtocolIE) {
+func (s *Server) handleSecondaryRATDataUsageReport(remoteAddr string, ieList []pdu.ProtocolIE, associationEpochs ...uint64) {
+	associationEpoch := s.currentAssociationEpoch(remoteAddr)
+	if len(associationEpochs) != 0 {
+		associationEpoch = associationEpochs[0]
+	}
 	var mmeUEID, enbUEID uint32
 	var reportIEIDs []uint16
 	var reportIELengths []int
@@ -40,8 +46,11 @@ func (s *Server) handleSecondaryRATDataUsageReport(remoteAddr string, ieList []p
 	if ue, ok := s.ueManager.GetByMMEID(mmeUEID); ok {
 		ue.Lock()
 		imsi := ue.IMSI
+		valid := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID
 		ue.Unlock()
-		log = log.With(zap.String("imsi", imsi))
+		if valid {
+			log = log.With(zap.String("imsi", imsi))
+		}
 	}
 
 	log.Info("s1ap: Secondary RAT Data Usage Report received (decode-only; not yet relayed to P-GW for charging)",

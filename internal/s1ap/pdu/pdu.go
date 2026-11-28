@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package pdu encodes and decodes S1AP PDUs using the APER codec.
 //
 // S1AP PDU structure (3GPP TS 36.413):
@@ -27,6 +29,11 @@ type PDU struct {
 	Criticality   aper.Criticality
 	Value         []byte // raw OPEN TYPE value (contains encoded procedure body)
 	Raw           []byte // original APER PDU bytes, for diagnostics
+
+	// AssociationEpoch is local receive metadata, not an encoded S1AP field.
+	// The SCTP acceptor stamps it once so a same-remote reconnect cannot make
+	// an old in-flight callback inherit the replacement association's identity.
+	AssociationEpoch uint64
 }
 
 // Decode decodes a raw APER-encoded S1AP PDU.

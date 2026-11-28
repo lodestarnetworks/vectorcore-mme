@@ -1,18 +1,30 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import "fmt"
 
 type DownlinkDataNotification struct {
-	TEID               uint32
-	SeqNum             uint32
+	TEID   uint32
+	SeqNum uint32
+	// DecodeFailureCause is set only by the S11 receive path when a malformed
+	// DDN cannot be represented safely. The S1 owner returns this exact cause
+	// with header TEID zero because no SGW session has been proven.
+	DecodeFailureCause uint8
 	Cause              *uint8
 	EBI                *uint8
+	// EBIs contains every EBI IE in wire order. EBI remains the first value
+	// for source compatibility with single-bearer callers.
+	EBIs               []uint8
 	ARP                *uint8
 	IMSI               string
 	SenderFTEID        *FTEID
 	DelayValue         *uint8
 	PagingServiceInfo  []byte
+	PagingServiceInfos [][]byte
 	LowPriorityRawIEs  []IE
+	// AdditionalEBIRawIE is retained for source compatibility. Valid EBI IEs
+	// are decoded into EBIs and never left opaque.
 	AdditionalEBIRawIE []IE
 }
 
@@ -44,10 +56,18 @@ func DecodeDownlinkDataNotification(m *Message) (*DownlinkDataNotification, erro
 			if err != nil {
 				return nil, fmt.Errorf("%w: invalid DDN EBI IE: %v", ErrMandatoryIEIncorrect, err)
 			}
+			if ebi == 0 {
+				return nil, fmt.Errorf("%w: DDN EBI must be nonzero", ErrMandatoryIEIncorrect)
+			}
+			for _, prior := range req.EBIs {
+				if prior == ebi {
+					return nil, fmt.Errorf("%w: duplicate DDN EBI %d", ErrMandatoryIEIncorrect, ebi)
+				}
+			}
+			req.EBIs = append(req.EBIs, ebi)
 			if req.EBI == nil {
-				req.EBI = &ebi
-			} else {
-				req.AdditionalEBIRawIE = append(req.AdditionalEBIRawIE, ie)
+				first := ebi
+				req.EBI = &first
 			}
 		case IETypeARP:
 			arp, err := DecodeARP(&ie)
@@ -74,7 +94,11 @@ func DecodeDownlinkDataNotification(m *Message) (*DownlinkDataNotification, erro
 			}
 			req.DelayValue = &delay
 		case IETypePagingSvcInfo:
-			req.PagingServiceInfo = append([]byte(nil), ie.Value...)
+			info := append([]byte(nil), ie.Value...)
+			req.PagingServiceInfos = append(req.PagingServiceInfos, info)
+			if req.PagingServiceInfo == nil {
+				req.PagingServiceInfo = append([]byte(nil), info...)
+			}
 		default:
 			req.LowPriorityRawIEs = append(req.LowPriorityRawIEs, ie)
 		}

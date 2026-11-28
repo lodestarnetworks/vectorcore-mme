@@ -1,8 +1,11 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s6a
 
 import (
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/fiorix/go-diameter/v4/diam"
 	"github.com/fiorix/go-diameter/v4/diam/avp"
@@ -25,22 +28,81 @@ func (h *Handlers) SendULR(imsi string, plmn [3]byte, mmeUEID uint32) error {
 	if err != nil {
 		return err
 	}
+	requestGeneration, err := h.reserveAsyncRequestGeneration(mmeUEID, "ULR")
+	if err != nil {
+		return err
+	}
 
 	sid := h.newSessionID(imsi)
-	h.pendingULR.Store(sid, mmeUEID)
+	pending := &pendingS6aRequest{mmeUEID: mmeUEID, requestGeneration: requestGeneration, procedure: "ULR", wire: newAsyncS6aWireState()}
+	h.pendingULR.Store(sid, pending)
+	if !h.publishAsyncInvariantPending(mmeUEID, "ULR", requestGeneration) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		// A rapid ULA may already own the map entry and be blocked on this
+		// exact object. Wire settlement must not depend on deleting the map.
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before pending publication")
+	}
+	if !h.asyncRequestOwnerValid(mmeUEID, "ULR", requestGeneration) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before publication")
+	}
 	if h.sgdCfg.Enabled && h.sgdCfg.SubscribeEPSOnlyAttach {
-		if receiver, ok := h.nas.(interface{ HandleSMSRegistrationPending(uint32) }); ok {
+		if receiver, ok := h.nas.(interface {
+			HandleSMSRegistrationPendingGeneration(uint32, uint64)
+		}); ok {
+			receiver.HandleSMSRegistrationPendingGeneration(mmeUEID, requestGeneration)
+		} else if receiver, ok := h.nas.(interface{ HandleSMSRegistrationPending(uint32) }); ok {
 			receiver.HandleSMSRegistrationPending(mmeUEID)
 		}
 	}
 
 	m := h.buildULR(sid, imsi, plmn, selected.DestinationHost, destinationRealm)
 
-	if _, err := m.WriteTo(selected.Connection); err != nil {
-		h.pendingULR.Delete(sid)
+	finishWire, admitted := h.beginAsyncRequestWire(mmeUEID, "ULR", requestGeneration)
+	if !admitted {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before wire admission")
+	}
+	if err := h.writeAsyncRequestBounded(m, selected.Connection); err != nil {
+		finishWire(false)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		h.pendingULR.CompareAndDelete(sid, pending)
+		// A rapid ULA can own the map entry while it waits on this immutable
+		// wire phase. Always settle the object even when map deletion loses.
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
 		h.reportTransactionFailure(selected)
 		return fmt.Errorf("s6a: ULR write: %w", err)
 	}
+	h.armS6aRequestTimeout(&h.pendingULR, sid, pending, func() {
+		h.nas.HandleULAResultWithSubscriberProfileGenerationAndSMS(mmeUEID, requestGeneration, "", nil, nil,
+			fmt.Errorf("s6a: ULA timeout"))
+	})
+	if !finishWire(true) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		pending.timer.Stop()
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		pending.wire.complete(false)
+		return fmt.Errorf("s6a: ULR owner cancelled during wire write")
+	}
+	pending.wire.complete(true)
 
 	metrics.S6aRequestsTotal.WithLabelValues("ULR", "sent").Inc()
 	h.log.Info("s6a: ULR sent",
@@ -63,10 +125,37 @@ func (h *Handlers) SendULRToHSS(req roaming.S6aRequest, mmeUEID uint32) error {
 	if err != nil {
 		return fmt.Errorf("s6a: route ULR for %s: %w", req.DestinationRealm, err)
 	}
+	requestGeneration, err := h.reserveAsyncRequestGeneration(mmeUEID, "ULR")
+	if err != nil {
+		return err
+	}
 	sid := h.newSessionID(req.SubscriberIMSI)
-	h.pendingULR.Store(sid, mmeUEID)
+	pending := &pendingS6aRequest{mmeUEID: mmeUEID, requestGeneration: requestGeneration, procedure: "ULR", wire: newAsyncS6aWireState()}
+	h.pendingULR.Store(sid, pending)
+	if !h.publishAsyncInvariantPending(mmeUEID, "ULR", requestGeneration) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before pending publication")
+	}
+	if !h.asyncRequestOwnerValid(mmeUEID, "ULR", requestGeneration) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before publication")
+	}
 	if h.sgdCfg.Enabled && h.sgdCfg.SubscribeEPSOnlyAttach {
-		if receiver, ok := h.nas.(interface{ HandleSMSRegistrationPending(uint32) }); ok {
+		if receiver, ok := h.nas.(interface {
+			HandleSMSRegistrationPendingGeneration(uint32, uint64)
+		}); ok {
+			receiver.HandleSMSRegistrationPendingGeneration(mmeUEID, requestGeneration)
+		} else if receiver, ok := h.nas.(interface{ HandleSMSRegistrationPending(uint32) }); ok {
 			receiver.HandleSMSRegistrationPending(mmeUEID)
 		}
 	}
@@ -75,11 +164,39 @@ func (h *Handlers) SendULRToHSS(req roaming.S6aRequest, mmeUEID uint32) error {
 		destHost = selected.DestinationHost
 	}
 	m := h.buildULR(sid, req.SubscriberIMSI, visited, destHost, req.DestinationRealm)
-	if _, err := m.WriteTo(selected.Connection); err != nil {
-		h.pendingULR.Delete(sid)
+	finishWire, admitted := h.beginAsyncRequestWire(mmeUEID, "ULR", requestGeneration)
+	if !admitted {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		return fmt.Errorf("s6a: ULR owner cancelled before wire admission")
+	}
+	if err := h.writeAsyncRequestBounded(m, selected.Connection); err != nil {
+		finishWire(false)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		h.pendingULR.CompareAndDelete(sid, pending)
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
 		h.reportTransactionFailure(selected)
 		return fmt.Errorf("s6a: ULR write: %w", err)
 	}
+	h.armS6aRequestTimeout(&h.pendingULR, sid, pending, func() {
+		h.nas.HandleULAResultWithSubscriberProfileGenerationAndSMS(mmeUEID, requestGeneration, "", nil, nil,
+			fmt.Errorf("s6a: ULA timeout"))
+	})
+	if !finishWire(true) {
+		h.pendingULR.CompareAndDelete(sid, pending)
+		pending.timer.Stop()
+		h.cancelAsyncRequestOwner(mmeUEID, "ULR", requestGeneration)
+		pending.wire.complete(false)
+		return fmt.Errorf("s6a: ULR owner cancelled during wire write")
+	}
+	pending.wire.complete(true)
 	metrics.S6aRequestsTotal.WithLabelValues("ULR", "sent").Inc()
 	h.log.Info("s6a: ULR sent", zap.Uint32("mme_ue_id", mmeUEID), zap.String("destination_realm", req.DestinationRealm), zap.String("visited_plmn_id_hex", hex.EncodeToString(visited[:])))
 	return nil
@@ -146,11 +263,12 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 		ContextIdentifier       uint32                  `avp:"Context-Identifier"`
 		ServiceSelection        string                  `avp:"Service-Selection"`
 		MIP6AgentInfo           MIP6AgentInfo           `avp:"MIP6-Agent-Info"`
-		PDNGWAllocationType     int32                   `avp:"PDN-GW-Allocation-Type"`
+		PDNGWAllocationType     []*diam.AVP             `avp:"PDN-GW-Allocation-Type"`
 		PDNType                 int32                   `avp:"PDN-Type"`
 		EPSSubscribedQoSProfile EPSSubscribedQoSProfile `avp:"EPS-Subscribed-QoS-Profile"`
 		AMBR                    AMBR                    `avp:"AMBR"`
 		APNOIReplacement        string                  `avp:"APN-OI-Replacement"`
+		VPLMNAddressAllowed     []*diam.AVP             `avp:"VPLMN-Dynamic-Address-Allowed"`
 	}
 	type APNProfile struct {
 		ContextIdentifier            uint32      `avp:"Context-Identifier"`
@@ -194,7 +312,29 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 		h.log.Warn("s6a: ULA: no pending ULR for session", zap.String("session", ula.SessionID))
 		return
 	}
-	mmeUEID := v.(uint32)
+	pending, ok := decodePendingS6aRequest(v)
+	if !ok {
+		h.log.Warn("s6a: ULA: invalid pending ULR owner", zap.String("session", ula.SessionID))
+		return
+	}
+	mmeUEID := pending.mmeUEID
+	requestGeneration := pending.requestGeneration
+	if pending.wire != nil && !pending.wire.wait() {
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		h.log.Warn("s6a: ULA arrived for request whose wire owner was cancelled", zap.String("session", ula.SessionID))
+		return
+	}
+	if pending.timer != nil {
+		pending.timer.Stop()
+	}
+	finish, ok := h.beginAsyncInvariantCallback(mmeUEID, "ULR", requestGeneration, false)
+	if !ok {
+		h.log.Warn("s6a: ULA owner cancelled before callback", zap.String("session", ula.SessionID))
+		return
+	}
+	defer finish()
 
 	metrics.S6aRequestsTotal.WithLabelValues("ULA", "ok").Inc()
 
@@ -206,19 +346,14 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 		h.log.Warn("s6a: ULA failure",
 			zap.Uint32("result_code", errCode),
 			zap.Uint32("mme_ue_id", mmeUEID))
-		h.nas.HandleULAResultWithSubscriberProfile(mmeUEID, "", nil,
+		h.nas.HandleULAResultWithSubscriberProfileGenerationAndSMS(mmeUEID, requestGeneration, "", nil, nil,
 			fmt.Errorf("s6a: ULA result code %d", errCode))
 		return
 	}
+	var smsRegistered *bool
 	if h.sgdCfg.Enabled && h.sgdCfg.SubscribeEPSOnlyAttach {
 		registered := ula.ULAFlags&(1<<1) != 0 // MME-Registered-for-SMS
-		if receiver, ok := h.nas.(interface{ HandleSMSRegistrationResult(uint32, bool, string) }); ok {
-			cause := ""
-			if !registered {
-				cause = "hss-not-registered"
-			}
-			receiver.HandleSMSRegistrationResult(mmeUEID, registered, cause)
-		}
+		smsRegistered = &registered
 	}
 
 	// Decode MSISDN (BCD-encoded OctetString)
@@ -244,13 +379,16 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 		MPSPriority:                     gateway.MPSPriority(ula.SubscriptionData.MPSPriority),
 		RegionalSubscriptionZoneCodes:   regionalZoneCodes,
 	}
+	seenAPNNames := make(map[string][]string)
+	unambiguousProfile := unambiguousAPNProfile(m)
 	for _, selected := range ula.SubscriptionData.APNConfigurationProfile.APNConfiguration {
 		cfg := gateway.APNConfiguration{
 			ContextIdentifier:       selected.ContextIdentifier,
 			ServiceSelection:        selected.ServiceSelection,
 			MIPHomeAgentHost:        string(selected.MIP6AgentInfo.MIPHomeAgentHost.DestinationHost),
 			APNOIReplacement:        selected.APNOIReplacement,
-			PDNGWAllocationType:     &selected.PDNGWAllocationType,
+			PDNGWAllocationType:     pgwAllocationType(selected.PDNGWAllocationType),
+			VPLMNAddressAllowed:     unambiguousProfile && vplmnAddressAllowed(selected.VPLMNAddressAllowed),
 			PDNType:                 pdnPolicyDefaultType(uint8(selected.PDNType)),
 			PDNTypePolicy:           uint8(selected.PDNType),
 			QCI:                     uint8(selected.EPSSubscribedQoSProfile.QoSClassIdentifier),
@@ -264,6 +402,18 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 			cfg.MIPHomeAgentAddress = []byte(selected.MIP6AgentInfo.MIPHomeAgentAddress[0])
 		}
 		if cfg.ServiceSelection != "" {
+			key := strings.ToLower(strings.TrimSpace(cfg.ServiceSelection))
+			if names := seenAPNNames[key]; len(names) != 0 {
+				// Ambiguous subscription groups can never grant visited breakout,
+				// irrespective of group order or APN letter case.
+				cfg.VPLMNAddressAllowed = false
+				for _, name := range names {
+					previous := profile.APNs[name]
+					previous.VPLMNAddressAllowed = false
+					profile.APNs[name] = previous
+				}
+			}
+			seenAPNNames[key] = append(seenAPNNames[key], cfg.ServiceSelection)
 			profile.APNs[cfg.ServiceSelection] = cfg
 		}
 	}
@@ -320,7 +470,7 @@ func (h *Handlers) handleULA(c diam.Conn, m *diam.Message) {
 		}
 		h.log.Info("s6a: ULA APN profile", fields...)
 	}
-	h.nas.HandleULAResultWithSubscriberProfile(mmeUEID, msisdn, profile, nil)
+	h.nas.HandleULAResultWithSubscriberProfileGenerationAndSMS(mmeUEID, requestGeneration, msisdn, profile, smsRegistered, nil)
 }
 
 // decodeMSISDN decodes an S6a MSISDN AVP value. TS 29.272 defines MSISDN as

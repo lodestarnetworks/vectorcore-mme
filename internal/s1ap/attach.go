@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -5,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -168,6 +171,13 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 					zap.String("mtmsi_hex", fmt.Sprintf("0x%08x", mtmsi)))
 			}
 			stmsiPresent = true
+		case pdu.IEGUMMEI:
+			// TS 36.413 permits an eNB without NNSF support to forward the
+			// optional UE-provided GUMMEI. This MME has already been selected
+			// for the S1 association, so accepting the IE requires no state
+			// change here.
+			log.Debug("s1ap: InitialUE: optional GUMMEI accepted",
+				zap.Int("open_type_len", len(ie.Value)))
 		}
 	}
 
@@ -203,21 +213,79 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 
 	// Allocate UE context
 	ue := s.ueManager.Allocate()
+	associationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
+	unlockTuple, tupleErr := s.lockS1TupleMutation(ue, remoteAddr, associationEpoch, enbUEID)
+	if tupleErr != nil {
+		log.Warn("s1ap: InitialUE tuple publication blocked by exact Reset reservation", zap.Error(tupleErr))
+		s.removeUEContext(ue)
+		return
+	}
 	ue.Lock()
 	ue.ENBS1APID = enbUEID
 	ue.ENBGlobalID = remoteAddr
+	ue.S1AssociationEpoch = associationEpoch
 	ue.S1BindingGeneration++
 	ue.S1BindingState = uecontext.S1BindingActive
+	// Receipt of InitialUEMessage establishes a logical S1 connection even
+	// though EMM registration and bearer setup are still in progress. Keeping
+	// ECM-IDLE here makes exact lifetime/epoch admission reject the very
+	// Authentication/SMC callbacks belonging to this connection.
+	ue.SetECMState(emm.ECMConnected)
 	s.applyS1APLocationToUELocked(ue, tai, ecgi)
 	mmeUEID := ue.MMEUES1APID
 	ue.Unlock()
+	unlockTuple()
 
 	log = log.With(zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("enb_ue_id", enbUEID))
 	log.Info("s1ap: Initial UE Message")
 
-	// Decode plain NAS — Attach Request must be unprotected; TAU from an idle UE
-	// arrives integrity-protected (the UE already has a security context).
-	result, err := nas.Decode(nasPDU, 0, 0, nil, nil, 0)
+	// TS 24.301 permits a UE that still holds a native EPS context to send an
+	// integrity-protected, unciphered Attach after the network has forgotten
+	// that context. Its visible plaintext is only a routing/input hint: never
+	// trust the old MAC or identity, and force identity confirmation plus AKA.
+	var result *nas.DecodeResult
+	var err error
+	untrustedProtectedAttach := false
+	secHdr, _, secHdrErr := emm.DecodeSecurityHeader(nasPDU)
+	if secHdrErr == nil && secHdr == emm.SecurityHeaderIntegrityAndCipher {
+		// InitialUE carries no trusted context with which to decrypt this NAS
+		// payload. In particular, never use ciphertext bytes as an inner message
+		// type and route them into TAU/Detach/ESR handling. The UE will retry via
+		// a conformant unciphered initial NAS procedure.
+		log.Warn("s1ap: dropping ciphered InitialUE NAS without a trusted context")
+		s.removeUEContext(ue)
+		return
+	}
+	if secHdrErr == nil && secHdr == emm.SecurityHeaderIntegrityProtected {
+		if decoded, isAttach, decodeErr := decodeUntrustedIntegrityOnlyAttach(nasPDU); decodeErr == nil && isAttach {
+			result = decoded
+			untrustedProtectedAttach = true
+		}
+		if result == nil {
+			// Extended Service Request is also unciphered. Its visible inner type
+			// is only a routing hint; the handler either returns cause 10 for a
+			// missing context or verifies the exact live context before acting.
+			if mac, seq, inner, parseErr := emm.ParseSecurityProtected(nasPDU); parseErr == nil {
+				if decoded, decodeErr := nas.Decode(inner, security.AlgIDEIA0, security.AlgIDEEA0, nil, nil, 0); decodeErr == nil &&
+					decoded.PD == emm.PDEPSMobilityMgmt && decoded.MsgType == emm.MsgExtendedServiceRequest {
+					decoded.SecHeaderType = secHdr
+					decoded.MAC = append([]byte(nil), mac...)
+					decoded.Sequence = seq
+					result = decoded
+				}
+			}
+		}
+	}
+	if result == nil {
+		if secHdrErr == nil && secHdr != emm.SecurityHeaderPlain {
+			// Never interpret cipher text (or an unverified protected payload) as
+			// plain NAS under EIA0/EEA0. The existing fallback below routes only
+			// the message classes that can safely perform owner-specific checks.
+			err = fmt.Errorf("protected InitialUE NAS requires context-specific dispatch")
+		} else {
+			result, err = nas.Decode(nasPDU, 0, 0, nil, nil, 0)
+		}
+	}
 	if err != nil {
 		// Decoding failed: check if this is a security-protected TAU Request
 		// (MAC verification requires the real UE keys, found only after GUTI lookup).
@@ -259,7 +327,7 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 			return
 		}
 		log.Warn("s1ap: InitialUE: NAS decode error", zap.Error(err))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return
 	}
 
@@ -285,14 +353,49 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 	if result.PD != emm.PDEPSMobilityMgmt || result.MsgType != emm.MsgAttachRequest {
 		log.Warn("s1ap: InitialUE: unexpected NAS message",
 			zap.Uint8("pd", result.PD), zap.Uint8("msg_type", result.MsgType))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return
 	}
 
 	ar, err := emm.DecodeAttachRequest(result.Inner)
 	if err != nil {
 		log.Warn("s1ap: InitialUE: Attach Request decode error", zap.Error(err))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
+		return
+	}
+
+	// This MME has no emergency bearer service. Reject the emergency NAS
+	// procedure before identity lookup, S6a authentication or APN selection so
+	// it cannot accidentally inherit the subscriber's ordinary internet/IMS
+	// service.
+	pdnReq := esm.DecodePDNConnectivityRequest(ar.ESMContainer)
+	emergencyPDN := pdnReq != nil && esm.IsEmergencyRequestType(pdnReq.RequestType)
+	if ar.AttachType == emm.AttachTypeEPSEmergency {
+		requestType := uint8(0)
+		if pdnReq != nil {
+			requestType = pdnReq.RequestType
+		}
+		log.Warn("s1ap: emergency attach rejected: emergency service unsupported",
+			zap.Uint8("attach_type", ar.AttachType),
+			zap.Uint8("pdn_request_type", requestType),
+			zap.Uint8("emm_cause", emm.CauseNoSuitableCellsInTA))
+		s.sendDownlinkNASTransport(remoteAddr, mmeUEID, enbUEID,
+			emm.EncodeAttachReject(emm.CauseNoSuitableCellsInTA))
+		s.removeUEContext(ue)
+		metrics.NASProceduresTotal.WithLabelValues("EmergencyAttach", "reject").Inc()
+		return
+	}
+	if emergencyPDN {
+		esmReject := esm.EncodePDNConnectivityReject(pdnReq.ProcedureTransactionID, esm.ESMCauseServiceOptionNotSupported)
+		log.Warn("s1ap: attach with emergency PDN request rejected: emergency service unsupported",
+			zap.Uint8("attach_type", ar.AttachType),
+			zap.Uint8("pdn_request_type", pdnReq.RequestType),
+			zap.Uint8("emm_cause", emm.CauseESMFailure),
+			zap.Uint8("esm_cause", esm.ESMCauseServiceOptionNotSupported))
+		s.sendDownlinkNASTransport(remoteAddr, mmeUEID, enbUEID,
+			emm.EncodeAttachRejectWithESMContainer(emm.CauseESMFailure, esmReject))
+		s.removeUEContext(ue)
+		metrics.NASProceduresTotal.WithLabelValues("EmergencyPDNConnectivity", "attach_reject").Inc()
 		return
 	}
 
@@ -301,23 +404,34 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 	var hashMMEInput []byte
 	if len(nasPDU) > 0 {
 		rawSecHdr, _, _ := emm.DecodeSecurityHeader(nasPDU)
-		if rawSecHdr == emm.SecurityHeaderPlain {
+		if rawSecHdr == emm.SecurityHeaderPlain || untrustedProtectedAttach {
 			hashMMEInput = plainAttachRequestNAS
 		}
+	}
+	if s.beginAttachAttempt(ue) == 0 {
+		log.Warn("s1ap: Attach Request lost to an applying Create Session result")
+		s.sendDownlinkNASTransport(remoteAddr, mmeUEID, enbUEID,
+			emm.EncodeAttachReject(emm.CauseNetworkFailure))
+		s.removeUEContext(ue)
+		return
 	}
 	ue.Lock()
 	ue.UENetworkCapability = ar.UENetworkCapability
 	ue.MSNetworkCapability = ar.MSNetworkCapability
 	ue.AttachType = ar.AttachType
-	ue.AttachSGsLUDone = false
-	ue.SGsLUFailCause = 0
 	ue.RequestedSMSOnly = ar.AdditionalUpdateType != nil && *ar.AdditionalUpdateType&emm.AdditionalUpdateTypeSMSOnlyBit != 0
 	ue.InitialAttachRequestNAS = hashMMEInput
+	ue.UntrustedProtectedAttach = untrustedProtectedAttach
+	if untrustedProtectedAttach {
+		// StoreAuthChallenge advances NASKSI exactly once when AIA arrives. By
+		// seeding it with the UE's old eKSI, the new native eKSI differs for
+		// every valid old KSI (and no-key 7 naturally advances to zero).
+		ue.NASKSI = ar.NASKeySetIdentifier
+	}
 	ue.Unlock()
 
 	// Decode ESM container to get PTI
 	if esmMsg, _ := esm.Decode(ar.ESMContainer); esmMsg != nil {
-		pdnReq := esm.DecodePDNConnectivityRequest(ar.ESMContainer)
 		var pco []byte
 		if pdnReq != nil {
 			pco = append([]byte(nil), pdnReq.PCO...)
@@ -328,8 +442,9 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 		ue.PDNRequest = append([]byte(nil), ar.ESMContainer...)
 		ue.PCO = append([]byte(nil), pco...)
 		ue.Unlock()
-		log.Debug("s1ap: decoded Attach Request ESM container",
+		log.Info("s1ap: decoded initial Attach ESM metadata",
 			zap.Int("esm_container_len", len(ar.ESMContainer)),
+			zap.Bool("esm_information_required", pdnReq != nil && pdnReq.ESMInformationRequired),
 			zap.Int("pco_len", len(pco)))
 	}
 
@@ -374,6 +489,8 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 
 	ue.Lock()
 	ue.IMSI = imsi
+	ue.AuthResyncAttempts = 0
+	ue.AuthChallengeUnconfirmed = true
 	ue.SetEMMState(emm.StateRegisteredInitiated)
 	ue.AttachStep = uecontext.AttachStepWaitingAIA
 	ue.Unlock()
@@ -384,7 +501,7 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 		}
 		log.Warn("s1ap: roaming admission rejected", zap.String("reason", err.Error()), zap.Uint8("emm_cause", cause))
 		s.sendDownlinkNASTransport(remoteAddr, mmeUEID, enbUEID, emm.EncodeAttachReject(cause))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return
 	}
 	if existing, ok := s.ueManager.GetByIMSI(imsi); ok && existing.MMEUES1APID != ue.MMEUES1APID {
@@ -401,7 +518,7 @@ func (s *Server) handleInitialUEMessage(remoteAddr string, p *pdu.PDU, ieList []
 		log.Error("s1ap: SendAIR failed", zap.Error(err))
 		rejectPDU := emm.EncodeAttachReject(emm.CauseNetworkFailure)
 		s.sendDownlinkNASTransport(remoteAddr, mmeUEID, enbUEID, rejectPDU)
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 	}
 }
 
@@ -410,6 +527,8 @@ func (s *Server) sendIdentityRequest(remoteAddr string, ue *uecontext.Context) {
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	enbUEID := ue.ENBS1APID
+	ue.AuthResyncAttempts = 0
+	ue.AuthChallengeUnconfirmed = true
 	ue.SetEMMState(emm.StateRegisteredInitiated)
 	ue.AttachStep = uecontext.AttachStepWaitingAIA // we'll re-use this step; Identity Response precedes AIR
 	ue.Unlock()
@@ -484,10 +603,11 @@ func (s *Server) handleUplinkNASTransport(remoteAddr string, p *pdu.PDU, ieList 
 		return
 	}
 
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, mmeUEID, enbUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, mmeUEID, enbUEID)
 	if !ok {
 		return
 	}
+	defer releaseOperation()
 
 	ue.Lock()
 	s.applyS1APLocationToUELocked(ue, tai, ecgi)
@@ -502,6 +622,14 @@ func (s *Server) handleUplinkNASTransport(remoteAddr string, p *pdu.PDU, ieList 
 
 // processNAS dispatches an uplink NAS PDU through the EMM state machine.
 func (s *Server) processNAS(ue *uecontext.Context, raw []byte) error {
+	ue.LockULNASReservation()
+	reservationHeld := true
+	defer func() {
+		if reservationHeld {
+			ue.UnlockULNASReservation()
+		}
+	}()
+
 	ue.Lock()
 	attachStep := ue.AttachStep
 	intAlg := ue.IntAlg
@@ -571,39 +699,43 @@ func (s *Server) processNAS(ue *uecontext.Context, raw []byte) error {
 		zap.Uint8("inner_message_type", result.MsgType),
 		zap.String("nas_hex", hex.EncodeToString(raw)))
 
-	switch result.PD {
-	case emm.PDEPSMobilityMgmt:
-		if !emm.IsKnownEMMMessageType(result.MsgType) {
-			log.Warn("s1ap: processNAS: unknown EMM message after security processing",
-				zap.Uint8("msg_type", result.MsgType),
-				zap.Uint32("ul_count_before", ulCountVal),
-				zap.Uint32("ul_count_used", countUsed),
-				zap.String("plain_nas_hex", hex.EncodeToString(result.Plain)),
-				zap.Bool("ul_count_committed", false))
-			return fmt.Errorf("processNAS: unknown EMM message type %#x", result.MsgType)
-		}
-		if commitULCount {
-			ue.Lock()
-			ue.ULNASCount = security.NASCount(countUsed)
-			ue.Unlock()
-		}
-		return s.processEMM(ue, result, attachStep)
-	case esm.PDEPSSessionMgmt:
-		if commitULCount {
-			ue.Lock()
-			ue.ULNASCount = security.NASCount(countUsed)
-			ue.Unlock()
-		}
-		return s.processESM(ue, result, log)
-	default:
+	if result.PD == emm.PDEPSMobilityMgmt && !emm.IsKnownEMMMessageType(result.MsgType) {
+		log.Warn("s1ap: processNAS: unknown EMM message after security processing",
+			zap.Uint8("msg_type", result.MsgType),
+			zap.Uint32("ul_count_before", ulCountVal),
+			zap.Uint32("ul_count_used", countUsed),
+			zap.String("plain_nas_hex", hex.EncodeToString(result.Plain)),
+			zap.Bool("ul_count_committed", false))
+		return fmt.Errorf("processNAS: unknown EMM message type %#x", result.MsgType)
+	}
+	if result.PD != emm.PDEPSMobilityMgmt && result.PD != esm.PDEPSSessionMgmt {
 		log.Warn("s1ap: processNAS: unexpected PD",
 			zap.Uint8("pd", result.PD),
 			zap.Uint32("ul_count_before", ulCountVal),
 			zap.Uint32("ul_count_used", countUsed),
 			zap.String("plain_nas_hex", hex.EncodeToString(result.Plain)),
 			zap.Bool("ul_count_committed", commitULCount))
+		return nil
 	}
-	return nil
+	if commitULCount {
+		ue.Lock()
+		// ULNASCount can also be reserved by authenticated InitialUE paths.
+		// Never overwrite a winner which changed the base while this PDU was
+		// being verified; retrying the stale PDU would otherwise rewind COUNT.
+		if current := uint32(ue.ULNASCount); current != ulCountVal {
+			ue.Unlock()
+			return fmt.Errorf("processNAS: UL NAS COUNT base changed during reservation: have %d want %d", current, ulCountVal)
+		}
+		ue.ULNASCount = security.NASCount(countUsed)
+		ue.Unlock()
+	}
+	ue.UnlockULNASReservation()
+	reservationHeld = false
+
+	if result.PD == emm.PDEPSMobilityMgmt {
+		return s.processEMM(ue, result, attachStep)
+	}
+	return s.processESM(ue, result, log)
 }
 
 // processEMM handles an EMM message routed through processNAS.
@@ -647,11 +779,7 @@ func (s *Server) processEMM(ue *uecontext.Context, result *nas.DecodeResult, att
 		return s.processAuthResponse(ue, result.Inner, log)
 
 	case emm.MsgAuthenticationFailure:
-		log.Warn("s1ap: Authentication Failure from UE")
-		rejectPDU := emm.EncodeAttachReject(emm.CauseMACFailure)
-		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, rejectPDU)
-		s.ueManager.Remove(ue)
-		return nil
+		return s.processAuthFailure(ue, result.Inner, log)
 
 	case emm.MsgSecurityModeComplete:
 		return s.processSMCComplete(ue, result.Inner, log)
@@ -666,7 +794,7 @@ func (s *Server) processEMM(ue *uecontext.Context, result *nas.DecodeResult, att
 			zap.String("emm_cause_name", emm.CauseName(cause)))
 		rejectPDU := emm.EncodeAttachReject(emm.CauseSecurityModeRejectedUnspecified)
 		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, rejectPDU)
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return nil
 
 	case emm.MsgAttachComplete:
@@ -700,6 +828,22 @@ func (s *Server) processEMM(ue *uecontext.Context, result *nas.DecodeResult, att
 
 func (s *Server) processExtendedServiceRequest(ue *uecontext.Context, body []byte, log *zap.Logger) error {
 	req, err := emm.DecodeExtendedServiceRequest(body)
+	if err == nil && req.ServiceType == emm.ServiceTypeMobileOriginatingCSFallbackEmergency {
+		ue.Lock()
+		mmeUEID := ue.MMEUES1APID
+		enbUEID := ue.ENBS1APID
+		enbAddr := ue.ENBGlobalID
+		associationEpoch := ue.S1AssociationEpoch
+		ue.Unlock()
+		if err := s.sendProtectedServiceRejectForUE(ue, mmeUEID, enbUEID, enbAddr, associationEpoch, emm.CauseCSDomainNotAvailable, "emergency MO-CSFB Extended Service Request"); err != nil {
+			log.Warn("s1ap: emergency Extended Service Request reject send failed", zap.Error(err))
+		}
+		log.Warn("s1ap: emergency MO-CSFB rejected: CS emergency service unsupported",
+			zap.Uint32("mme_ue_id", mmeUEID),
+			zap.Uint8("emm_cause", emm.CauseCSDomainNotAvailable))
+		metrics.NASProceduresTotal.WithLabelValues("ExtendedServiceRequest", "emergency_reject").Inc()
+		return nil
+	}
 	if err == nil && req.ServiceType == emm.ServiceTypeMobileTerminatingCSFallback {
 		ue.Lock()
 		mmeUEID, imsi := ue.MMEUES1APID, ue.IMSI
@@ -725,8 +869,9 @@ func (s *Server) processExtendedServiceRequest(ue *uecontext.Context, body []byt
 		mmeUEID := ue.MMEUES1APID
 		enbUEID := ue.ENBS1APID
 		enbAddr := ue.ENBGlobalID
+		associationEpoch := ue.S1AssociationEpoch
 		ue.Unlock()
-		if err := s.sendProtectedServiceRejectForUE(ue, mmeUEID, enbUEID, enbAddr, emm.CauseCSDomainNotAvailable, "MO-CSFB Extended Service Request"); err != nil {
+		if err := s.sendProtectedServiceRejectForUE(ue, mmeUEID, enbUEID, enbAddr, associationEpoch, emm.CauseCSDomainNotAvailable, "MO-CSFB Extended Service Request"); err != nil {
 			// A missing S1 route cannot turn the unsupported CSFB request into an
 			// EPS failure. The production path logs the send error; pending IMS
 			// activation remains untouched either way.
@@ -821,12 +966,29 @@ func (s *Server) processAuthResponse(ue *uecontext.Context, body []byte, log *za
 	if err != nil {
 		return fmt.Errorf("processAuthResponse: decode: %w", err)
 	}
+	ue.Lock()
+	operationMMEID := ue.MMEUES1APID
+	ue.Unlock()
+	owner, _, releaseOperation, admitted := s.beginAsyncUEOperation(operationMMEID, "authentication-response", func(candidate *uecontext.Context) bool {
+		if candidate != ue || candidate.AttachStep != uecontext.AttachStepWaitingAuthResp {
+			return false
+		}
+		candidate.AttachStep = uecontext.AttachStepProcessingAuthResponse
+		candidate.StopTimer(uecontext.TimerT3460)
+		return true
+	})
+	if !admitted || owner != ue {
+		return fmt.Errorf("processAuthResponse: UE operation is no longer current")
+	}
+	defer releaseOperation()
 
 	ue.Lock()
 	xres := ue.XRES
 	kasme := ue.KASME
 	ueCap := ue.UENetworkCapability
 	msCap := ue.MSNetworkCapability
+	initialAttach := append([]byte(nil), ue.InitialAttachRequestNAS...)
+	untrustedProtectedAttach := ue.UntrustedProtectedAttach
 	mmeUEID := ue.MMEUES1APID
 	enbAddr := ue.ENBGlobalID
 	enbUEID := ue.ENBS1APID
@@ -838,25 +1000,41 @@ func (s *Server) processAuthResponse(ue *uecontext.Context, body []byte, log *za
 
 	if !security.VerifyRES(xres, ar.RES) {
 		log.Warn("s1ap: Authentication Response: RES mismatch", zap.Uint32("mme_ue_id", mmeUEID))
-		rejectPDU := emm.EncodeAttachReject(emm.CauseMACFailure)
-		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, rejectPDU)
-		s.ueManager.Remove(ue)
+		s.sendAdmittedDownlinkNASOrLog(ue, emm.EncodeAuthenticationReject(), "Authentication Response reject")
+		s.removeUEContext(ue)
 		return nil
 	}
-	s.confirmAuthenticatedIdentityOwnership(ue, log)
-
-	// Select algorithms based on UE capability and network preference
-	cap, capErr := emm.DecodeUENetworkCapability(ueCap)
-	intAlg := security.AlgIDEIA0
-	encAlg := security.AlgIDEEA0
-	if capErr == nil {
-		if id, ok := security.PreferredAlgorithm(s.secCfg.IntegrityAlgorithms, cap.SupportedIntegrityAlgs()); ok {
-			intAlg = id
-		}
-		if id, ok := security.PreferredAlgorithm(s.secCfg.CipheringAlgorithms, cap.SupportedCipheringAlgs()); ok {
-			encAlg = id
-		}
+	ue.Lock()
+	ue.AuthResyncAttempts = 0
+	ue.AuthChallengeUnconfirmed = false
+	ue.Unlock()
+	// A successful AKA does not authorize a null-integrity security context.
+	// Fail closed before deriving keys, claiming identity ownership, or sending
+	// SMC; malformed capabilities must never become implicit EIA0/EEA0 support.
+	rejectSecurityCapabilities := func(reason string) error {
+		log.Warn("s1ap: Authentication Response: security capability negotiation rejected",
+			zap.Uint32("mme_ue_id", mmeUEID), zap.String("reason", reason))
+		rejectPDU := emm.EncodeAttachReject(emm.CauseUESecurityCapabMismatch)
+		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, rejectPDU)
+		s.removeUEContext(ue)
+		return nil
 	}
+	if err := s.secCfg.ValidateIntegrityPolicy(); err != nil {
+		return rejectSecurityCapabilities("invalid network integrity policy")
+	}
+	cap, capErr := emm.DecodeUENetworkCapability(ueCap)
+	if capErr != nil {
+		return rejectSecurityCapabilities("malformed UE network capability")
+	}
+	intAlg, intOK := security.PreferredAlgorithm(s.secCfg.IntegrityAlgorithms, cap.SupportedIntegrityAlgs())
+	if !intOK || (intAlg != security.AlgIDEIA1 && intAlg != security.AlgIDEIA2) {
+		return rejectSecurityCapabilities("no common non-null integrity algorithm")
+	}
+	encAlg, encOK := security.PreferredAlgorithm(s.secCfg.CipheringAlgorithms, cap.SupportedCipheringAlgs())
+	if !encOK {
+		return rejectSecurityCapabilities("no common ciphering algorithm")
+	}
+	s.confirmAuthenticatedIdentityOwnership(ue, log)
 
 	// Derive NAS keys
 	knasInt, knasEnc, err := security.DeriveNASKeys(kasme, intAlg, encAlg)
@@ -880,7 +1058,11 @@ func (s *Server) processAuthResponse(ue *uecontext.Context, body []byte, log *za
 	if checker, ok := s.s6a.(interface{ S13Enabled() bool }); ok {
 		requestIMEISV = checker.S13Enabled()
 	}
-	smcPlain := emm.EncodeSecurityModeCommandWithKSIHashAndIMEISVRequest(intAlg, encAlg, nasKSI, replayedUECap, nil, requestIMEISV)
+	var hashMME []byte
+	if untrustedProtectedAttach && len(initialAttach) > 0 {
+		hashMME = security.HashMME(initialAttach)
+	}
+	smcPlain := emm.EncodeSecurityModeCommandWithKSIHashAndIMEISVRequest(intAlg, encAlg, nasKSI, replayedUECap, hashMME, requestIMEISV)
 	// SMC is sent integrity-protected with the new keys but NOT ciphered
 	smcProtected, err := nas.EncodeIntegrityProtectedNewEPSSecurityContext(smcPlain, intAlg, knasInt, dlCount)
 	if err != nil {
@@ -929,10 +1111,10 @@ func (s *Server) processAuthResponse(ue *uecontext.Context, body []byte, log *za
 		zap.Int("ms_network_capability_len", len(msCap)),
 		zap.Int("protected_smc_len", len(smcProtected)))
 
-	s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, smcProtected)
-	ue.Lock()
-	ue.DLNASCount.Increment()
-	ue.Unlock()
+	if err := s.sendPreparedProtectedNASOwned(ue, smcProtected, dlCount, "Security Mode Command"); err != nil {
+		s.removeUEContext(ue)
+		return fmt.Errorf("processAuthResponse: Security Mode Command: %w", err)
+	}
 	log.Info("s1ap: Security Mode Command sent",
 		zap.Uint32("mme_ue_id", mmeUEID),
 		zap.Uint8("int_alg", intAlg), zap.Uint8("enc_alg", encAlg))
@@ -954,6 +1136,19 @@ func (s *Server) processSMCComplete(ue *uecontext.Context, body []byte, log *zap
 	}
 
 	ue.Lock()
+	// TS 33.401 7.2.5.2.3: fresh AKA derives KeNB using the uplink NAS
+	// COUNT of Security Mode Complete. Preserve it before an equipment
+	// Identity Response or another later uplink message advances COUNT.
+	if err := s.createASSecuritySnapshotLocked(ue, "initial_attach"); err != nil {
+		ue.Unlock()
+		return fmt.Errorf("processSMCComplete: AS security snapshot: %w", err)
+	}
+	// The HASH_MME obligation belongs only to the just-completed initial
+	// protected-Attach fallback. Never leak it into a later authentication.
+	if ue.UntrustedProtectedAttach {
+		ue.UntrustedProtectedAttach = false
+		ue.InitialAttachRequestNAS = nil
+	}
 	imsi := ue.IMSI
 	identity := ue.IMEISV
 	if identity == "" {
@@ -1059,12 +1254,13 @@ func (s *Server) processAttachComplete(ue *uecontext.Context, body []byte, log *
 	s.tryStartInitialAccessModifyBearer(ue, "attach-complete")
 
 	if s.operCfg.EMMInformation.Enabled && s.operCfg.EMMInformation.SendAfterAttach {
+		s.markAttachEMMInformationPending(ue, "attach")
 		if shouldDeferAttachEMMInformation(ue) {
 			log.Info("s1ap: deferring EMM Information after Attach",
 				zap.Uint32("mme_ue_id", mmeUEID),
 				zap.String("reason", "secondary-ims-expected"))
 		} else {
-			s.sendEMMInformation(mmeUEID, "attach", log)
+			s.trySendPendingAttachEMMInformation(ue, "attach", log)
 		}
 	}
 
@@ -1076,6 +1272,7 @@ func (s *Server) processAttachComplete(ue *uecontext.Context, body []byte, log *
 // both available. Call it after either event; the PDN transaction flags make it
 // safe for duplicate or concurrent notifications.
 func (s *Server) tryStartInitialAccessModifyBearer(ue *uecontext.Context, trigger string) {
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	bindingGeneration := ue.S1BindingGeneration
@@ -1106,18 +1303,16 @@ func (s *Server) tryStartInitialAccessModifyBearer(ue *uecontext.Context, trigge
 				zap.String("enb_s1u_address", pdn.ENBU_IP.String()))
 		}
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		s.log.Debug("s1ap: initial access Modify Bearer deferred; waiting for prerequisites", fields...)
 		return
 	}
-	if pdn.ModifyBearerSent || pdn.ModifyBearerAccepted || pdn.ModifyBearerFailed {
+	if s.s1Replacements[ue] != nil || pdn.ModifyBearerSent || pdn.ModifyBearerAccepted || pdn.ModifyBearerFailed {
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
 		return
 	}
 
-	pdn.ModifyBearerSent = true
-	pdn.ModifyBearerAccepted = false
-	pdn.ModifyBearerFailed = false
-	pdn.State = "modify-bearer-pending"
 	mbr := &gtpv2.ModifyBearerRequest{
 		SGWAddress:            pdn.SGWAddress,
 		SGWC_TEID:             pdn.SGWC_TEID,
@@ -1127,10 +1322,24 @@ func (s *Server) tryStartInitialAccessModifyBearer(ue *uecontext.Context, trigge
 		RATType:               gtpv2.RATTypeEUTRAN,
 		IncludeIndicationCRSI: true,
 		OmitRATType:           true,
+		ExpectedMMES11TEID:    pdn.LocalS11TEID,
 	}
+	owner, ownerErr := s.publishAccessModifyBearerLocked(ue, pdn, mbr)
+	if ownerErr != nil {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		s.log.Debug("s1ap: initial access Modify Bearer not admitted",
+			zap.Uint32("mme_ue_id", mmeUEID), zap.Uint8("ebi", defaultEBI), zap.Error(ownerErr))
+		return
+	}
+	pdn.ModifyBearerSent = true
+	pdn.ModifyBearerAccepted = false
+	pdn.ModifyBearerFailed = false
+	pdn.State = "modify-bearer-pending"
 	sgwS1UIP := append([]byte(nil), pdn.SGWU_IP...)
 	sgwS1UTEID := pdn.SGWU_TEID
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
 	s.log.Info("s1ap: sending initial access S11 Modify Bearer Request",
 		zap.String("trigger", trigger),
@@ -1143,12 +1352,15 @@ func (s *Server) tryStartInitialAccessModifyBearer(ue *uecontext.Context, trigge
 		zap.String("enb_s1u_address", mbr.ENBU_IP.String()),
 		zap.Uint32("enb_s1u_teid", mbr.ENBU_TEID),
 		zap.String("transaction_state", "modify-bearer-pending"),
+		zap.String("correlation_id", owner.CorrelationID),
 		zap.Uint64("s1_binding_generation", bindingGeneration))
-	go func() {
-		if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
-			s.log.Warn("s1ap: SendMBR failed for initial access", zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
-		}
-	}()
+	// The immutable high-level owner is already published. Submit S11 before
+	// returning rather than leaving an untracked goroutine which could begin a
+	// stale access mutation after terminal removal or a later BBM reservation.
+	if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
+		s.log.Warn("s1ap: SendMBR failed for initial access", zap.Uint32("mme_ue_id", mmeUEID), zap.Error(err))
+		s.HandleMBRResult(mmeUEID, owner.CorrelationID, nil, err)
+	}
 }
 
 func (s *Server) confirmAuthenticatedIdentityOwnership(ue *uecontext.Context, log *zap.Logger) {
@@ -1188,8 +1400,11 @@ func (s *Server) confirmAuthenticatedIdentityOwnership(ue *uecontext.Context, lo
 			zap.Bool("ownership_confirmed", true),
 			zap.Bool("context_replacement_authorized", true),
 			zap.Bool("s11_delete_required", true))
-		s.sendDeleteSession(existing)
-		s.ueManager.Remove(existing)
+		// Claim terminal ownership before any S11 cleanup.  An already-admitted
+		// callback on the superseded Context must finish before the Delete
+		// Session is sent, and no new callback may enter between cleanup and
+		// index removal.
+		s.ueManager.RemoveWithCleanup(existing, s.cleanupNetworkDetach)
 	}
 
 	s.ueManager.UpdateIMSI(ue, imsi)
@@ -1201,12 +1416,36 @@ func (s *Server) processDetach(ue *uecontext.Context, body []byte, log *zap.Logg
 	if err != nil {
 		return fmt.Errorf("processDetach: decode detach request: %w", err)
 	}
+	quiesced, ok := s.beginUEDetachTerminal(ue)
+	if !ok {
+		return fmt.Errorf("processDetach: terminal owner unavailable")
+	}
+	if s.afterUEDetachTerminalPublished != nil {
+		s.afterUEDetachTerminalPublished(ue)
+	}
+	// Network detach is rare and terminal. Waiting here is bounded and holds
+	// no Manager/replacement/UE lock; existing callbacks retain their operation
+	// leases and drain, while the published terminal gate rejects every new
+	// callback. A timeout fails closed into Manager-owned cleanup on this
+	// operation's release rather than emitting terminal signalling concurrently.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-quiesced:
+	case <-timer.C:
+		s.failUEDetachTerminal(ue)
+		return fmt.Errorf("processDetach: timed out quiescing admitted UE operations")
+	}
+	if !s.ueDetachTerminalStillOwned(ue) {
+		return fmt.Errorf("processDetach: terminal ownership changed while quiescing")
+	}
 	s.cancelReachabilityForDetach(ue)
 
 	ue.Lock()
 	mmeUEID := ue.MMEUES1APID
 	enbAddr := ue.ENBGlobalID
 	enbUEID := ue.ENBS1APID
+	associationEpoch := ue.S1AssociationEpoch
 	imsi := ue.IMSI
 	intAlg := ue.IntAlg
 	encAlg := ue.EncAlg
@@ -1216,9 +1455,6 @@ func (s *Server) processDetach(ue *uecontext.Context, body []byte, log *zap.Logg
 	sgsState := ue.SGsState
 	sgsVLRName := ue.SGsVLRName
 	ue.SetEMMState(emm.StateDeregisteredInitiated)
-	// Set before any DSR goes out: a fast S-GW answer must not remove the
-	// context while the eNB still owes a UE Context Release Complete.
-	ue.DetachS1ReleasePending = true
 	ue.Unlock()
 
 	log.Info("s1ap: Detach Request from UE",
@@ -1244,17 +1480,41 @@ func (s *Server) processDetach(ue *uecontext.Context, body []byte, log *zap.Logg
 		detachAccept := emm.EncodeDetachAccept()
 		protected, encErr := nas.EncodeIntegrityAndCiphered(detachAccept, intAlg, encAlg, knasInt, knasEnc, dlCount)
 		if encErr != nil {
+			s.failUEDetachTerminal(ue)
 			return fmt.Errorf("processDetach: encode detach accept: %w", encErr)
 		}
+		ue.S1ProcedureDispatchMu.Lock()
+		ue.Lock()
+		if uint32(ue.DLNASCount) != dlCount || ue.S1AssociationEpoch != associationEpoch ||
+			ue.ENBGlobalID != enbAddr || ue.ENBS1APID != enbUEID || !ue.S1TerminalRemovalPending {
+			ue.Unlock()
+			ue.S1ProcedureDispatchMu.Unlock()
+			s.failUEDetachTerminal(ue)
+			return fmt.Errorf("processDetach: exact protected Detach owner changed")
+		}
 		if waitForIMSIDetachAck {
-			s.deferDetachAcceptForIMSIDetachAck(ue, mmeUEID, enbUEID, enbAddr, protected, log)
+			// The terminal gate excludes other protected NAS while the SGs
+			// acknowledgement is pending. The deferred callback retires COUNT at
+			// its final exact claim, so a Reset which wins first consumes nothing.
+			ue.Unlock()
+			s.deferDetachAcceptForIMSIDetachAck(ue, mmeUEID, enbUEID, enbAddr, associationEpoch, dlCount, protected, log)
+			ue.S1ProcedureDispatchMu.Unlock()
 			log.Info("s1ap: Detach Accept withheld pending SGsAP-IMSI-DETACH-ACK",
 				zap.Uint32("mme_ue_id", mmeUEID), zap.Uint32("dl_nas_count", dlCount))
 		} else {
-			s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, protected)
-			ue.Lock()
+			// The exact owner won final dispatch admission. Retire COUNT before
+			// the protected PDU can enter SCTP; a write error is ambiguous and
+			// must never make this key stream reusable.
 			ue.DLNASCount.Increment()
 			ue.Unlock()
+			tuple := s1AccessTuple{Remote: enbAddr, AssociationEpoch: associationEpoch,
+				MMEID: mmeUEID, ENBID: enbUEID, HasMMEID: true, HasENBID: true}
+			sendErr := s.sendS1ReplacementDownlinkNAS(tuple, protected)
+			ue.S1ProcedureDispatchMu.Unlock()
+			if sendErr != nil {
+				s.failUEDetachTerminal(ue)
+				return fmt.Errorf("processDetach: exact Detach Accept: %w", sendErr)
+			}
 			log.Info("s1ap: Detach Accept sent",
 				zap.Uint32("mme_ue_id", mmeUEID),
 				zap.Uint32("dl_nas_count", dlCount),
@@ -1280,6 +1540,9 @@ func (s *Server) processDetach(ue *uecontext.Context, body []byte, log *zap.Logg
 	// Release all active PDN sessions. Detach can arrive with multiple active
 	// PDNs (for example internet + IMS), so a single UE-level DSR is not enough.
 	s.sendDeleteSessionsForDetach(ue)
+	ue.Lock()
+	ue.S1TerminalS11CleanupCompleted = true
+	ue.Unlock()
 
 	// Initiate UE context release; metrics.AttachedUEs.Dec() is called in
 	// handleUEContextReleaseComplete once the eNB confirms release, guarded by
@@ -1287,7 +1550,10 @@ func (s *Server) processDetach(ue *uecontext.Context, body []byte, log *zap.Logg
 	// until the withheld Detach Accept above actually goes out, since the S1
 	// signalling connection is needed to deliver it.
 	if !waitForIMSIDetachAck {
-		s.sendDetachUEContextReleaseCommand(ue, enbAddr, mmeUEID, enbUEID)
+		if err := s.sendUEContextReleaseCommandConfirmed(enbAddr, associationEpoch, mmeUEID, enbUEID, s1ReplacementSCTPWriteTimeout); err != nil {
+			s.failUEDetachTerminal(ue)
+			return fmt.Errorf("processDetach: exact UE Context Release Command: %w", err)
+		}
 	}
 
 	metrics.NASProceduresTotal.WithLabelValues("Detach", "request").Inc()
@@ -1336,7 +1602,7 @@ func (s *Server) processIdentityResponse(ue *uecontext.Context, body []byte, log
 		ue.Unlock()
 		rejectPDU := emm.EncodeAttachReject(emm.CauseUEIdentityCannotBeDerived)
 		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, rejectPDU)
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return nil
 	}
 
@@ -1376,7 +1642,7 @@ func (s *Server) processIdentityResponse(ue *uecontext.Context, body []byte, log
 		ue.Unlock()
 		log.Warn("s1ap: roaming admission rejected", zap.String("reason", err.Error()), zap.Uint8("emm_cause", cause))
 		s.sendDownlinkNASTransport(enbAddr, mmeUEID, enbUEID, emm.EncodeAttachReject(cause))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return nil
 	}
 	if existing, ok := s.ueManager.GetByIMSI(idResp.IMSI); ok && existing.MMEUES1APID != ue.MMEUES1APID {
@@ -1401,7 +1667,7 @@ func (s *Server) handleEquipmentIdentityFailure(ue *uecontext.Context, log *zap.
 	// a fail-closed deployment rejects here rather than creating a session.
 	if policy, ok := s.s6a.(interface{ S13FailurePolicy() string }); ok && policy.S13FailurePolicy() == "reject" {
 		s.sendDownlinkNASTransport(remote, mmeUEID, enbID, emm.EncodeAttachReject(emm.CauseNetworkFailure))
-		s.ueManager.Remove(ue)
+		s.removeUEContext(ue)
 		return nil
 	}
 	_ = imsi

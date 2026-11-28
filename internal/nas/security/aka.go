@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package security implements 3GPP NAS security functions per TS 33.401.
 //
 // Key derivation chain:
@@ -15,9 +17,9 @@ import (
 
 // AKAVectors holds one authentication vector received from the HSS via S6a AIR/AIA.
 type AKAVector struct {
-	RAND []byte // 16 bytes
-	XRES []byte // 8 bytes
-	AUTN []byte // 16 bytes: SQN_AK[6] | AMF[2] | MAC[8]
+	RAND  []byte // 16 bytes
+	XRES  []byte // 8 bytes
+	AUTN  []byte // 16 bytes: SQN_AK[6] | AMF[2] | MAC[8]
 	KASME []byte // 32 bytes
 }
 

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package gtpv2 implements the GTPv2-C (GTP version 2 control plane) codec
 // per 3GPP TS 29.274. Only the messages needed for S11 (MME ↔ S-GW) are
 // implemented: Create/Modify/Delete Session.
@@ -54,6 +56,7 @@ const (
 	IETypeBearerContext      uint8 = 93
 	IETypeChargingChars      uint8 = 95
 	IETypePDNType            uint8 = 99
+	IETypePTI                uint8 = 100 // Procedure Transaction ID
 	IETypeMMContext          uint8 = 107 // TS 29.274 §8.38 (EPS Security Context)
 	IETypePDNConnection      uint8 = 109 // TS 29.274 §8.41 (grouped bearer context)
 	IETypeUETimeZone         uint8 = 114
@@ -65,7 +68,6 @@ const (
 	IETypeARP                uint8 = 155
 	IETypeEPCTimer           uint8 = 156
 	IETypeULITimestamp       uint8 = 170 // TS 29.274 §8.141 (ULI Timestamp)
-	IETypeRANNASCause        uint8 = 172 // TS 29.274 §8.103
 	IETypePagingSvcInfo      uint8 = 186
 	IETypeIntegerNumber      uint8 = 187
 )
@@ -78,26 +80,48 @@ const (
 
 // Cause values (TS 29.274 Table 8.4-1, selected).
 const (
-	CauseRequestAccepted             uint8 = 16
-	CauseRequestAcceptedPartially    uint8 = 17
-	CauseNewPDNTypeDueToNetworkPref  uint8 = 18
-	CauseNewPDNTypeDueToSingleAddr   uint8 = 19
-	CauseContextNotFound             uint8 = 64
-	CauseInvalidMsgFormat            uint8 = 65
-	CauseServiceNotSupported         uint8 = 68
-	CauseMandatoryIEIncorrect        uint8 = 69
-	CauseMandatoryIEMissing          uint8 = 70
-	CauseSystemFailure               uint8 = 72
-	CauseAllDynamicAddressesOccupied uint8 = 84
-	CauseUEIsNotResponding           uint8 = 87
-	CauseUnableToPageUE              uint8 = 90
-	CauseUERefuses                   uint8 = 88
-	CauseRequestRejected             uint8 = 94
-	CauseConditionalIEMissing        uint8 = 103
-	CauseUEAlreadyReattached         uint8 = 115
+	CauseLocalDetach                    uint8 = 2
+	CauseCompleteDetach                 uint8 = 3
+	CauseRATChanged3GPPToNon3GPP        uint8 = 4
+	CauseISRDeactivation                uint8 = 5
+	CauseErrorIndicationReceived        uint8 = 6
+	CauseIMSIDetachOnly                 uint8 = 7
+	CauseReactivationRequested          uint8 = 8
+	CausePDNReconnectionDisallowed      uint8 = 9
+	CauseAccessChangedNon3GPPTo3GPP     uint8 = 10
+	CausePDNConnectionInactivityExpired uint8 = 11
+	CausePGWNotResponding               uint8 = 12
+	CauseNetworkFailure                 uint8 = 13
+	CauseQoSParameterMismatch           uint8 = 14
+	CauseEPSTo5GSMobility               uint8 = 15
+	CauseRequestAccepted                uint8 = 16
+	CauseRequestAcceptedPartially       uint8 = 17
+	CauseNewPDNTypeDueToNetworkPref     uint8 = 18
+	CauseNewPDNTypeDueToSingleAddr      uint8 = 19
+	CauseContextNotFound                uint8 = 64
+	CauseInvalidMsgFormat               uint8 = 65
+	CauseServiceNotSupported            uint8 = 68
+	CauseMandatoryIEIncorrect           uint8 = 69
+	CauseMandatoryIEMissing             uint8 = 70
+	CauseSystemFailure                  uint8 = 72
+	CauseAllDynamicAddressesOccupied    uint8 = 84
+	CauseUEIsNotResponding              uint8 = 87
+	CauseUERefuses                      uint8 = 88
+	CauseServiceDenied                  uint8 = 89
+	CauseUnableToPageUE                 uint8 = 90
+	CauseRequestRejected                uint8 = 94
+	CauseConditionalIEMissing           uint8 = 103
+	// Cause 110 is the TS 29.274 DDN response for a temporary rejection while
+	// genuine inter-node handover, TAU/RAU, or equivalent mobility work owns
+	// the UE. Same-MME owner misses use cause 90 instead.
+	CauseTemporarilyRejectedHandoverTAU uint8 = 110
+	CauseUEAlreadyReattached            uint8 = 115
 
 	// Deprecated alias kept for existing callers that still mean "rejected".
 	CauseRequestDenied uint8 = CauseRequestRejected
+	// Compatibility spelling retained for frozen lifetime call sites. New DDN
+	// policy code uses CauseTemporarilyRejectedHandoverTAU.
+	CauseTemporarilyRejectedDueToHandoverTAU uint8 = CauseTemporarilyRejectedHandoverTAU
 )
 
 var (
@@ -161,10 +185,14 @@ func CauseName(cause uint8) string {
 		return "Unable to page UE"
 	case CauseUERefuses:
 		return "UE refuses"
+	case CauseServiceDenied:
+		return "Service denied"
 	case CauseRequestRejected:
 		return "Request rejected"
 	case CauseConditionalIEMissing:
 		return "Conditional IE missing"
+	case CauseTemporarilyRejectedHandoverTAU:
+		return "Temporarily rejected due to handover/TAU/RAU procedure in progress"
 	case CauseUEAlreadyReattached:
 		return "UE already re-attached"
 	default:

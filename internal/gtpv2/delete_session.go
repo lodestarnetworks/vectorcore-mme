@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import (
@@ -20,6 +22,22 @@ type DeleteSessionRequest struct {
 	ULIECI              uint32
 	IncludeULITimestamp bool
 	ULITimestamp        uint32
+	// CorrelationID is local-only state carried through the exact S11
+	// transaction callback. It is never encoded on the wire.
+	CorrelationID string
+}
+
+// DeleteSessionResult carries the exact S11 request/response envelope back to
+// the owning MME procedure. A response header TEID of zero denotes a local
+// send/timeout failure for which no peer response existed.
+type DeleteSessionResult struct {
+	Peer               string
+	SeqNum             uint32
+	RequestedSGWCTEID  uint32
+	ExpectedMMES11TEID uint32
+	ResponseHeaderTEID uint32
+	LinkedEBI          uint8
+	Cause              uint8
 }
 
 // Encode returns the wire bytes for this DSR with the given sequence number.

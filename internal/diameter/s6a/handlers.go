@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package s6a implements the S6a Diameter interface (3GPP TS 29.272).
 // The MME is the Diameter client; it connects outbound to the HSS.
 package s6a
@@ -38,8 +40,8 @@ const (
 // ResultHandler is the callback interface that s1ap.Server implements.
 // S6a calls these methods asynchronously when Diameter answers arrive.
 type ResultHandler interface {
-	HandleAIAResult(mmeUEID uint32, rand, xres, autn, kasme []byte, err error)
-	HandleULAResultWithSubscriberProfile(mmeUEID uint32, msisdn string, profile *gateway.SubscriberProfile, err error)
+	HandleAIAResultGeneration(mmeUEID uint32, requestGeneration uint64, rand, xres, autn, kasme []byte, err error)
+	HandleULAResultWithSubscriberProfileGenerationAndSMS(mmeUEID uint32, requestGeneration uint64, msisdn string, profile *gateway.SubscriberProfile, smsRegistered *bool, err error)
 }
 
 // Handlers is the S6a Diameter client.
@@ -47,23 +49,22 @@ type ResultHandler interface {
 type Handlers struct {
 	cfg         config.S6aConfig
 	diameterCfg config.DiameterConfig
+	nfCfg       config.NFConfig
 	ueManager   *uecontext.Manager
 	nas         ResultHandler
-	detachFn    func(ue *uecontext.Context) // optional; wired from S1AP for CLR cleanup
+	detachFn    func(ue *uecontext.Context) bool // optional; owns quiesce, cleanup, and removal
 	log         *zap.Logger
 
 	settings *sm.Settings
 
 	peers *peer.Manager
 
-	pendingAIR  sync.Map // sessionID string → uint32 (mmeUEID)
-	pendingULR  sync.Map // sessionID string → uint32 (mmeUEID)
+	pendingAIR  sync.Map // sessionID string → pendingS6aRequest
+	pendingULR  sync.Map // sessionID string → pendingS6aRequest
 	pendingS13  sync.Map // sessionID string → pendingS13
 	pendingOFR  sync.Map // sessionID string → chan sgd.MOAnswer
 	pendingALR  sync.Map // sessionID string → chan uint32
-	pendingNOR  sync.Map // sessionID string → chan uint32 (NOA result code)
 	mtResults   sync.Map // exact inbound TFR identity -> cachedMTResult
-	mtInFlight  sync.Map // exact inbound TFR identity -> *mtInFlightCall
 	s13Cfg      config.S13Config
 	sgdCfg      config.SGdConfig
 	slgCfg      config.SLgConfig
@@ -83,34 +84,478 @@ type Handlers struct {
 	}
 
 	sessionSeq atomic.Uint64
+	// asyncRequestTimeoutOverride is a deterministic test seam. AIR/ULR have
+	// no stateful Diameter session and therefore require an explicit local
+	// response bound so pending ownership cannot leak indefinitely.
+	asyncRequestTimeoutOverride time.Duration
+	// asyncRequestWriteTimeoutOverride bounds the admitted request-wire phase
+	// in deterministic tests. Production closes a stuck peer at the fixed
+	// default so the exact UE lifetime can always converge.
+	asyncRequestWriteTimeoutOverride time.Duration
+	asyncInvariantMu                 sync.Mutex
+	asyncInvariantGeneration         uint64
+	asyncInvariantOwners             map[asyncS6aOwnerKey]*asyncS6aOwnerState
+	// selectPeerOverride is a deterministic wire-lifecycle test seam. Nil in
+	// production; normal routing always uses the shared peer manager.
+	selectPeerOverride func(uint32, string) (*peer.Peer, error)
 }
 
 const mtResultCacheTTL = 2 * time.Minute
+const defaultAsyncS6aRequestTimeout = 10 * time.Second
 
 type cachedMTResult struct {
-	outcome   sgd.MTOutcome
+	result    uint32
+	rpui      []byte
 	expiresAt time.Time
 }
 
-// mtInFlightCall lets a retransmitted TFR (RFC 6733 §5.5.4, e.g. after a
-// peer failover) wait for the original delivery instead of starting a second
-// one. outcome is written before done is closed.
-type mtInFlightCall struct {
-	done    chan struct{}
-	outcome sgd.MTOutcome
+type pendingS13 struct {
+	mmeUEID           uint32
+	requestGeneration uint64
+	timer             *time.Timer
+	imei              string
+	imeisv            string
+	wire              *asyncS6aWireState
 }
 
-type pendingS13 struct {
-	mmeUEID uint32
-	timer   *time.Timer
-	imei    string
-	imeisv  string
+type pendingS6aRequest struct {
+	mmeUEID           uint32
+	requestGeneration uint64
+	procedure         string
+	timer             *time.Timer
+	wire              *asyncS6aWireState
+}
+
+// asyncS6aWireState joins a response or zero-duration timeout which arrives
+// while the request write is still completing. State written before done is
+// closed is immutable and visible to every waiter.
+type asyncS6aWireState struct {
+	done      chan struct{}
+	succeeded bool
+	once      sync.Once
+}
+
+type asyncS6aOwnerKey struct {
+	mmeUEID    uint32
+	procedure  string
+	generation uint64
+}
+
+type asyncS6aOwnerState struct {
+	pending         bool
+	timer           bool
+	published       bool
+	answerCallback  bool
+	timeoutCallback bool
+	wireSend        bool
+}
+
+// S6AInvariantSnapshot is an identifiers-free, internally consistent view of
+// every AIR/ULR/ECR request owner from reservation through answer/timeout.
+type S6AInvariantSnapshot struct {
+	Generation             uint64
+	PendingAIR             int
+	PendingULR             int
+	PendingECR             int
+	ActiveRequestTimers    int
+	ActiveAnswerCallbacks  int
+	ActiveTimeoutCallbacks int
+	ActiveOwnerLeases      int
+	ActiveRequestWireSends int
+}
+
+func decodePendingS6aRequest(value any) (pendingS6aRequest, bool) {
+	switch pending := value.(type) {
+	case *pendingS6aRequest:
+		if pending == nil {
+			return pendingS6aRequest{}, false
+		}
+		return *pending, true
+	case pendingS6aRequest:
+		return pending, true
+	case uint32:
+		// Legacy unit fixtures may inject only an MME ID. Generation zero is
+		// accepted only by the direct test-compatible S1AP callback path; every
+		// production request reserves and carries a non-zero generation.
+		return pendingS6aRequest{mmeUEID: pending}, true
+	default:
+		return pendingS6aRequest{}, false
+	}
+}
+
+func (h *Handlers) reserveAsyncRequestGeneration(mmeUEID uint32, procedure string) (uint64, error) {
+	if owner, ok := h.nas.(interface {
+		BeginS6aRequestOwner(uint32, string) (uint64, error)
+	}); ok {
+		generation, err := owner.BeginS6aRequestOwner(mmeUEID, procedure)
+		if err == nil {
+			h.registerAsyncInvariantOwner(mmeUEID, procedure, generation)
+		}
+		return generation, err
+	}
+	if h.ueManager == nil {
+		return 0, fmt.Errorf("%s: UE manager unavailable", procedure)
+	}
+	ue, ok := h.ueManager.GetByMMEID(mmeUEID)
+	if !ok {
+		return 0, fmt.Errorf("%s: UE %d not found", procedure, mmeUEID)
+	}
+	lease, ok := h.ueManager.AcquireCommitLifetime(ue)
+	if !ok {
+		return 0, fmt.Errorf("%s: UE %d is terminal", procedure, mmeUEID)
+	}
+	defer lease.Release()
+	ue.Lock()
+	defer ue.Unlock()
+	if !lease.Valid() {
+		return 0, fmt.Errorf("%s: UE %d lifetime changed", procedure, mmeUEID)
+	}
+	var generation *uint64
+	switch procedure {
+	case "AIR":
+		generation = &ue.S6aAIRGeneration
+	case "ULR":
+		generation = &ue.S6aULRGeneration
+	case "ECR":
+		generation = &ue.S13RequestGeneration
+	default:
+		return 0, fmt.Errorf("unsupported asynchronous procedure %q", procedure)
+	}
+	if *generation == ^uint64(0) {
+		return 0, fmt.Errorf("%s: UE %d request generation exhausted", procedure, mmeUEID)
+	}
+	*generation++
+	h.registerAsyncInvariantOwner(mmeUEID, procedure, *generation)
+	return *generation, nil
+}
+
+func (h *Handlers) cancelAsyncRequestOwner(mmeUEID uint32, procedure string, generation uint64) {
+	if owner, ok := h.nas.(interface {
+		CancelS6aRequestOwner(uint32, string, uint64)
+	}); ok {
+		owner.CancelS6aRequestOwner(mmeUEID, procedure, generation)
+	}
+	h.cancelAsyncInvariantOwner(mmeUEID, procedure, generation)
+}
+
+func (h *Handlers) asyncRequestOwnerValid(mmeUEID uint32, procedure string, generation uint64) bool {
+	if owner, ok := h.nas.(interface {
+		S6aRequestOwnerValid(uint32, string, uint64) bool
+	}); ok {
+		return owner.S6aRequestOwnerValid(mmeUEID, procedure, generation)
+	}
+	return true
+}
+
+func (h *Handlers) asyncRequestTimeout() time.Duration {
+	if h.asyncRequestTimeoutOverride > 0 {
+		return h.asyncRequestTimeoutOverride
+	}
+	return defaultAsyncS6aRequestTimeout
+}
+
+func (h *Handlers) asyncRequestWriteTimeout() time.Duration {
+	if h.asyncRequestWriteTimeoutOverride > 0 {
+		return h.asyncRequestWriteTimeoutOverride
+	}
+	return 2 * time.Second
+}
+
+func newAsyncS6aWireState() *asyncS6aWireState {
+	return &asyncS6aWireState{done: make(chan struct{})}
+}
+
+func (w *asyncS6aWireState) complete(succeeded bool) {
+	if w == nil {
+		return
+	}
+	w.once.Do(func() {
+		w.succeeded = succeeded
+		close(w.done)
+	})
+}
+
+func (w *asyncS6aWireState) wait() bool {
+	if w == nil {
+		return true
+	}
+	<-w.done
+	return w.succeeded
+}
+
+// writeAsyncRequestBounded keeps the exact request owner live until the
+// Diameter write has either returned or a timeout has closed and joined the
+// peer connection. SCTP does not implement SetWriteDeadline in the deployed
+// library, so closing the exact connection is the only portable way to abort
+// a blocked kernel write. Close is required to unblock Conn.Write; joining the
+// goroutine prevents a stale request from escaping after ownership drains.
+func (h *Handlers) writeAsyncRequestBounded(message *diam.Message, connection diam.Conn) error {
+	if message == nil || connection == nil {
+		return fmt.Errorf("diameter: missing request message or connection")
+	}
+	timeout := h.asyncRequestWriteTimeout()
+	result := make(chan error, 1)
+	go func() {
+		_, err := message.WriteTo(connection)
+		result <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-timer.C:
+		connection.Close()
+		writeErr := <-result
+		if writeErr != nil {
+			return fmt.Errorf("diameter request write timed out after %s: %w", timeout, writeErr)
+		}
+		return fmt.Errorf("diameter request write timed out after %s", timeout)
+	}
+}
+
+func (h *Handlers) armS6aRequestTimeout(pendingMap *sync.Map, sessionID string, pending *pendingS6aRequest, onTimeout func()) {
+	pending.timer = time.AfterFunc(h.asyncRequestTimeout(), func() {
+		if !pending.wire.wait() {
+			return
+		}
+		if pendingMap.CompareAndDelete(sessionID, pending) {
+			finish, ok := h.beginAsyncInvariantCallback(pending.mmeUEID, pending.procedure, pending.requestGeneration, true)
+			if !ok {
+				return
+			}
+			defer finish()
+			onTimeout()
+		}
+	})
+}
+
+// CancelAsyncRequestOwner removes the Diameter half of an exact request when
+// Manager removal/Reset has cancelled its S1AP lifetime owner. It is safe to
+// call after an answer already claimed the entry.
+func (h *Handlers) CancelAsyncRequestOwner(mmeUEID uint32, procedure string, generation uint64) {
+	var pendingMap *sync.Map
+	switch procedure {
+	case "AIR":
+		pendingMap = &h.pendingAIR
+	case "ULR":
+		pendingMap = &h.pendingULR
+	case "ECR":
+		h.pendingS13.Range(func(key, value any) bool {
+			pending, ok := value.(*pendingS13)
+			if ok && pending.mmeUEID == mmeUEID && pending.requestGeneration == generation &&
+				h.pendingS13.CompareAndDelete(key, pending) {
+				if pending.timer != nil {
+					pending.timer.Stop()
+				}
+				pending.wire.complete(false)
+			}
+			return true
+		})
+		h.cancelAsyncInvariantOwner(mmeUEID, procedure, generation)
+		return
+	default:
+		return
+	}
+	pendingMap.Range(func(key, value any) bool {
+		pending, ok := decodePendingS6aRequest(value)
+		if ok && pending.mmeUEID == mmeUEID && pending.requestGeneration == generation &&
+			pendingMap.CompareAndDelete(key, value) {
+			if pending.timer != nil {
+				pending.timer.Stop()
+			}
+			pending.wire.complete(false)
+		}
+		return true
+	})
+	h.cancelAsyncInvariantOwner(mmeUEID, procedure, generation)
+}
+
+func (h *Handlers) registerAsyncInvariantOwner(mmeUEID uint32, procedure string, generation uint64) {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	if h.asyncInvariantGeneration == 0 {
+		h.asyncInvariantGeneration = 1
+	}
+	if h.asyncInvariantOwners == nil {
+		h.asyncInvariantOwners = make(map[asyncS6aOwnerKey]*asyncS6aOwnerState)
+	}
+	if h.asyncInvariantOwners[key] == nil {
+		// Reservation is the lifecycle linearization point. Count the logical
+		// request and its bounded timeout from here, including the short gap
+		// before the Diameter Session-Id map and concrete timer are published.
+		// This keeps every coherent snapshot conservative and prevents a
+		// request owner from being mistaken for quiescence.
+		h.asyncInvariantOwners[key] = &asyncS6aOwnerState{pending: true, timer: true}
+		h.asyncInvariantGeneration++
+	}
+	h.asyncInvariantMu.Unlock()
+}
+
+func (h *Handlers) publishAsyncInvariantPending(mmeUEID uint32, procedure string, generation uint64) bool {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	defer h.asyncInvariantMu.Unlock()
+	owner := h.asyncInvariantOwners[key]
+	if owner == nil || !owner.pending || !owner.timer || owner.published || owner.answerCallback || owner.timeoutCallback {
+		return false
+	}
+	owner.published = true
+	h.asyncInvariantGeneration++
+	return true
+}
+
+func (h *Handlers) beginAsyncInvariantWire(mmeUEID uint32, procedure string, generation uint64) bool {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	defer h.asyncInvariantMu.Unlock()
+	owner := h.asyncInvariantOwners[key]
+	if owner == nil || !owner.pending || !owner.timer || !owner.published || owner.wireSend ||
+		owner.answerCallback || owner.timeoutCallback {
+		return false
+	}
+	owner.wireSend = true
+	h.asyncInvariantGeneration++
+	return true
+}
+
+func (h *Handlers) finishAsyncInvariantWire(mmeUEID uint32, procedure string, generation uint64) {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	if owner := h.asyncInvariantOwners[key]; owner != nil && owner.wireSend {
+		owner.wireSend = false
+		h.asyncInvariantGeneration++
+	}
+	h.asyncInvariantMu.Unlock()
+}
+
+// beginAsyncRequestWire transfers the S1 owner into a bounded request write
+// before any Diameter bytes are emitted. The finish result says whether the
+// exact request may remain pending for an answer after the write.
+func (h *Handlers) beginAsyncRequestWire(mmeUEID uint32, procedure string, generation uint64) (func(bool) bool, bool) {
+	var finishOwner func(bool) bool
+	if owner, ok := h.nas.(interface {
+		BeginS6aRequestWire(uint32, string, uint64) (func(bool) bool, bool)
+	}); ok {
+		var admitted bool
+		finishOwner, admitted = owner.BeginS6aRequestWire(mmeUEID, procedure, generation)
+		if !admitted {
+			return nil, false
+		}
+	} else {
+		finishOwner = func(written bool) bool { return written }
+	}
+	if !h.beginAsyncInvariantWire(mmeUEID, procedure, generation) {
+		finishOwner(false)
+		return nil, false
+	}
+	var once sync.Once
+	keep := false
+	return func(written bool) bool {
+		once.Do(func() {
+			keep = finishOwner(written)
+			h.finishAsyncInvariantWire(mmeUEID, procedure, generation)
+		})
+		return keep
+	}, true
+}
+
+func (h *Handlers) claimAsyncInvariantCallback(mmeUEID uint32, procedure string, generation uint64, timeout bool) bool {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	defer h.asyncInvariantMu.Unlock()
+	owner := h.asyncInvariantOwners[key]
+	if owner == nil || !owner.pending || !owner.timer || owner.wireSend {
+		return false
+	}
+	owner.pending = false
+	owner.timer = false
+	owner.timeoutCallback = timeout
+	owner.answerCallback = !timeout
+	h.asyncInvariantGeneration++
+	return true
+}
+
+func (h *Handlers) finishAsyncInvariantCallback(mmeUEID uint32, procedure string, generation uint64) {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	if owner := h.asyncInvariantOwners[key]; owner != nil && (owner.answerCallback || owner.timeoutCallback) {
+		delete(h.asyncInvariantOwners, key)
+		h.asyncInvariantGeneration++
+	}
+	h.asyncInvariantMu.Unlock()
+}
+
+// beginAsyncInvariantCallback atomically transfers the counts-only request
+// owner into an answer or timeout callback owner. Generation zero is retained
+// solely for old direct decoder fixtures; no production reservation emits it.
+func (h *Handlers) beginAsyncInvariantCallback(mmeUEID uint32, procedure string, generation uint64, timeout bool) (func(), bool) {
+	if generation == 0 {
+		return func() {}, true
+	}
+	if !h.claimAsyncInvariantCallback(mmeUEID, procedure, generation, timeout) {
+		// The Manager/Reset cancellation may have won after the Diameter map
+		// entry was claimed. Settle the S1 half as well; never resurrect it.
+		h.cancelAsyncRequestOwner(mmeUEID, procedure, generation)
+		return nil, false
+	}
+	return func() { h.finishAsyncInvariantCallback(mmeUEID, procedure, generation) }, true
+}
+
+func (h *Handlers) cancelAsyncInvariantOwner(mmeUEID uint32, procedure string, generation uint64) {
+	key := asyncS6aOwnerKey{mmeUEID: mmeUEID, procedure: procedure, generation: generation}
+	h.asyncInvariantMu.Lock()
+	if h.asyncInvariantOwners[key] != nil {
+		delete(h.asyncInvariantOwners, key)
+		h.asyncInvariantGeneration++
+	}
+	h.asyncInvariantMu.Unlock()
+}
+
+// InvariantSnapshot returns one coherent counts-only snapshot. The generation
+// advances on every owner publication, pending/timer transition, callback
+// claim, cancellation, and completion, so two equal samples exclude same-count
+// ABA activity.
+func (h *Handlers) InvariantSnapshot() S6AInvariantSnapshot {
+	h.asyncInvariantMu.Lock()
+	defer h.asyncInvariantMu.Unlock()
+	if h.asyncInvariantGeneration == 0 {
+		h.asyncInvariantGeneration = 1
+	}
+	snapshot := S6AInvariantSnapshot{Generation: h.asyncInvariantGeneration}
+	for key, owner := range h.asyncInvariantOwners {
+		snapshot.ActiveOwnerLeases++
+		if owner.pending {
+			switch key.procedure {
+			case "AIR":
+				snapshot.PendingAIR++
+			case "ULR":
+				snapshot.PendingULR++
+			case "ECR":
+				snapshot.PendingECR++
+			}
+		}
+		if owner.timer {
+			snapshot.ActiveRequestTimers++
+		}
+		if owner.answerCallback {
+			snapshot.ActiveAnswerCallbacks++
+		}
+		if owner.timeoutCallback {
+			snapshot.ActiveTimeoutCallbacks++
+		}
+		if owner.wireSend {
+			snapshot.ActiveRequestWireSends++
+		}
+	}
+	return snapshot
 }
 
 // NewHandlers creates a new S6a handler set.
 func NewHandlers(
 	cfg config.S6aConfig,
 	diameterCfg config.DiameterConfig,
+	nfCfg config.NFConfig,
 	ueManager *uecontext.Manager,
 	nas ResultHandler,
 	log *zap.Logger,
@@ -123,13 +568,16 @@ func NewHandlers(
 		FirmwareRevision: 1,
 	}
 	h := &Handlers{
-		cfg:         cfg,
-		diameterCfg: diameterCfg,
-		ueManager:   ueManager,
-		nas:         nas,
-		log:         log,
-		settings:    settings,
-		slgTx:       newSLgTransactions(1024),
+		cfg:                      cfg,
+		diameterCfg:              diameterCfg,
+		nfCfg:                    nfCfg,
+		ueManager:                ueManager,
+		nas:                      nas,
+		log:                      log,
+		settings:                 settings,
+		slgTx:                    newSLgTransactions(1024),
+		asyncInvariantGeneration: 1,
+		asyncInvariantOwners:     make(map[asyncS6aOwnerKey]*asyncS6aOwnerState),
 	}
 	h.peers = peer.New(diameterCfg, log, h.buildMux)
 	return h
@@ -141,9 +589,10 @@ func (h *Handlers) SetResultHandler(nas ResultHandler) {
 	h.nas = nas
 }
 
-// SetDetachFn wires the network-triggered detach callback (called on CLR).
-// The fn should send DSR to the S-GW and clean up S1AP resources.
-func (h *Handlers) SetDetachFn(fn func(ue *uecontext.Context)) {
+// SetDetachFn wires the network-triggered detach callback (called on CLR and
+// terminal IDR). The function owns the full quiesce, network cleanup, and
+// Manager-removal sequence and reports whether it claimed terminal ownership.
+func (h *Handlers) SetDetachFn(fn func(ue *uecontext.Context) bool) {
 	h.detachFn = fn
 }
 
@@ -245,9 +694,6 @@ func (h *Handlers) buildMux(onCER diam.HandlerFunc) *sm.StateMachine {
 	mux.HandleIdx(
 		diam.CommandIndex{AppID: appIDS6a, Code: diam.PurgeUE, Request: false},
 		diam.HandlerFunc(h.handlePUA))
-	mux.HandleIdx(
-		diam.CommandIndex{AppID: appIDS6a, Code: diam.Notify, Request: false},
-		diam.HandlerFunc(h.handleNOA))
 	if h.sgdCfg.Enabled {
 		mux.HandleIdx(diam.CommandIndex{AppID: sgd.ApplicationID, Code: sgd.CommandMOForwardShortMessage, Request: false}, diam.HandlerFunc(h.handleOFA))
 		mux.HandleIdx(diam.CommandIndex{AppID: sgd.ApplicationID, Code: sgd.CommandMTForwardShortMessage, Request: true}, diam.HandlerFunc(h.handleTFR))
@@ -317,20 +763,21 @@ func (h *Handlers) handleTFR(c diam.Conn, m *diam.Message) {
 		return
 	}
 	h.log.Info("sgd: MT-FSM request received", zap.String("imsi", req.IMSI), zap.String("session_id", req.SessionID), zap.Uint32("hop_by_hop", m.Header.HopByHopID), zap.Uint32("end_to_end", m.Header.EndToEndID))
-	// MT delivery can take up to sgd.transaction_timeout (paging, Service
-	// Request, RP-ACK). go-diameter dispatches each connection's messages
-	// sequentially in its read loop, so blocking here would stall DWR/DWA
-	// and every other request on this SGd connection, letting either side's
-	// watchdog close it mid-transaction (see the same reasoning in
-	// handlePLR). Answer from a goroutine; connection writes are serialised
-	// by go-diameter.
-	go h.serveTFR(c, m, req, mtTFRCacheKey(m, req))
-}
-
-func (h *Handlers) serveTFR(c diam.Conn, m *diam.Message, req *sgd.MTRequest, cacheKey string) {
-	outcome, duplicate := h.resolveMTResult(m, req, cacheKey)
-	result := outcome.Code()
-	ans, err := sgd.BuildTFA(m, h.diameterCfg.OriginHost, h.diameterCfg.OriginRealm, outcome)
+	cacheKey := mtTFRCacheKey(m, req)
+	result, rpui, duplicate := h.lookupMTResult(cacheKey)
+	if duplicate {
+		h.log.Info("sgd: duplicate MT-FSM request detected",
+			zap.String("imsi", req.IMSI), zap.String("session_id", req.SessionID),
+			zap.Uint32("hop_by_hop", m.Header.HopByHopID), zap.Uint32("end_to_end", m.Header.EndToEndID))
+	} else {
+		result = uint32(diam.UnableToComply)
+		if receiver, ok := h.nas.(interface {
+			HandleSGdMT(*sgd.MTRequest) (uint32, []byte)
+		}); ok {
+			result, rpui = receiver.HandleSGdMT(req)
+		}
+	}
+	ans, err := sgd.BuildTFA(m, h.diameterCfg.OriginHost, h.diameterCfg.OriginRealm, result, rpui)
 	if err != nil {
 		h.log.Warn("sgd: build TFA", zap.Error(err))
 		return
@@ -340,53 +787,10 @@ func (h *Handlers) serveTFR(c diam.Conn, m *diam.Message, req *sgd.MTRequest, ca
 		h.log.Warn("sgd: TFA write failed", zap.String("imsi", req.IMSI), zap.String("session_id", req.SessionID), zap.Uint32("hop_by_hop", m.Header.HopByHopID), zap.Uint32("end_to_end", m.Header.EndToEndID), zap.Error(err))
 		return
 	}
+	if !duplicate {
+		h.storeMTResult(cacheKey, result, rpui)
+	}
 	h.log.Info("sgd: MT-FSM answer transmitted", zap.String("imsi", req.IMSI), zap.String("session_id", req.SessionID), zap.Uint32("hop_by_hop", m.Header.HopByHopID), zap.Uint32("end_to_end", m.Header.EndToEndID), zap.Uint32("result_code", result), zap.Bool("duplicate", duplicate))
-}
-
-// resolveMTResult returns the TFA outcome for one TFR. Exactly one caller per
-// cache key runs the NAS delivery; a retransmission arriving meanwhile waits
-// for it, and one arriving later is answered from the result cache. The
-// result is cached as soon as delivery finishes, before the TFA is written,
-// so a retransmission after a failed TFA write never re-delivers to the UE.
-func (h *Handlers) resolveMTResult(m *diam.Message, req *sgd.MTRequest, cacheKey string) (outcome sgd.MTOutcome, duplicate bool) {
-	logDuplicate := func(msg string) {
-		h.log.Info(msg,
-			zap.String("imsi", req.IMSI), zap.String("session_id", req.SessionID),
-			zap.Uint32("hop_by_hop", m.Header.HopByHopID), zap.Uint32("end_to_end", m.Header.EndToEndID))
-	}
-	if cached, ok := h.lookupMTResult(cacheKey); ok {
-		logDuplicate("sgd: duplicate MT-FSM request detected")
-		return cached, true
-	}
-	call := &mtInFlightCall{done: make(chan struct{})}
-	if v, loaded := h.mtInFlight.LoadOrStore(cacheKey, call); loaded {
-		existing := v.(*mtInFlightCall)
-		logDuplicate("sgd: duplicate MT-FSM request while original is in progress")
-		<-existing.done
-		return existing.outcome.Clone(), true
-	}
-	// The original may have finished between the cache miss and LoadOrStore;
-	// it caches before leaving mtInFlight, so re-check before delivering.
-	if cached, ok := h.lookupMTResult(cacheKey); ok {
-		call.outcome = cached.Clone()
-		h.mtInFlight.Delete(cacheKey)
-		close(call.done)
-		logDuplicate("sgd: duplicate MT-FSM request detected")
-		return cached, true
-	}
-	outcome = sgd.MTBaseResult(diam.UnableToComply)
-	defer func() {
-		h.storeMTResult(cacheKey, outcome)
-		call.outcome = outcome.Clone()
-		h.mtInFlight.Delete(cacheKey)
-		close(call.done)
-	}()
-	if receiver, ok := h.nas.(interface {
-		HandleSGdMT(*sgd.MTRequest) sgd.MTOutcome
-	}); ok {
-		outcome = receiver.HandleSGdMT(req)
-	}
-	return outcome, false
 }
 
 // mtTFRCacheKey intentionally includes Diameter transaction identity. A new
@@ -397,21 +801,21 @@ func mtTFRCacheKey(m *diam.Message, req *sgd.MTRequest) string {
 	return fmt.Sprintf("%s:%08x:%08x:%s:%x", req.SessionID, m.Header.HopByHopID, m.Header.EndToEndID, req.IMSI, payload[:])
 }
 
-func (h *Handlers) lookupMTResult(key string) (sgd.MTOutcome, bool) {
+func (h *Handlers) lookupMTResult(key string) (uint32, []byte, bool) {
 	v, ok := h.mtResults.Load(key)
 	if !ok {
-		return sgd.MTOutcome{}, false
+		return 0, nil, false
 	}
 	cached := v.(cachedMTResult)
 	if !cached.expiresAt.After(time.Now()) {
 		h.mtResults.Delete(key)
-		return sgd.MTOutcome{}, false
+		return 0, nil, false
 	}
-	return cached.outcome.Clone(), true
+	return cached.result, append([]byte(nil), cached.rpui...), true
 }
 
-func (h *Handlers) storeMTResult(key string, outcome sgd.MTOutcome) {
-	h.mtResults.Store(key, cachedMTResult{outcome: outcome.Clone(), expiresAt: time.Now().Add(mtResultCacheTTL)})
+func (h *Handlers) storeMTResult(key string, result uint32, rpui []byte) {
+	h.mtResults.Store(key, cachedMTResult{result: result, rpui: append([]byte(nil), rpui...), expiresAt: time.Now().Add(mtResultCacheTTL)})
 }
 
 // SendMobileOriginatedSMS implements the transport-neutral SMS service's SGd
@@ -428,7 +832,7 @@ func (h *Handlers) SendMobileOriginatedSMS(ctx context.Context, req *smsservice.
 		return nil, err
 	}
 	h.log.Info("sgd: peer selected for MO SMS", zap.String("peer", selected.Name), zap.String("destination_host", selected.DestinationHost))
-	sid := h.newSessionID(req.IMSI)
+	sid := h.moSessionID(req)
 	m, err := sgd.BuildOFR(sgd.MORequest{SessionID: sid, OriginHost: h.diameterCfg.OriginHost, OriginRealm: h.diameterCfg.OriginRealm, DestinationHost: selected.DestinationHost, DestinationRealm: h.diameterCfg.OriginRealm, IMSI: req.IMSI, MSISDN: req.MSISDN, SCAddress: h.sgdCfg.SMSCAddress, SCAddressEncoding: h.sgdCfg.SGdSCAddressEncoding, SMRPUI: req.SMRPUI})
 	if err != nil {
 		return nil, err
@@ -531,7 +935,7 @@ func (h *Handlers) SendEquipmentCheck(imsi, identity string, mmeUEID uint32) err
 	if !h.S13Enabled() {
 		return fmt.Errorf("s13: disabled")
 	}
-	selected, err := h.peers.SelectPeer(s13.ApplicationID, h.diameterCfg.OriginRealm)
+	selected, err := h.selectApplicationPeer(s13.ApplicationID, h.diameterCfg.OriginRealm)
 	if err != nil {
 		return fmt.Errorf("s13: route ECR: %w", err)
 	}
@@ -546,27 +950,81 @@ func (h *Handlers) SendEquipmentCheck(imsi, identity string, mmeUEID uint32) err
 	if err != nil {
 		return err
 	}
-	pending := &pendingS13{mmeUEID: mmeUEID, imei: normalizedIMEI}
+	requestGeneration, err := h.reserveAsyncRequestGeneration(mmeUEID, "ECR")
+	if err != nil {
+		return err
+	}
+	pending := &pendingS13{mmeUEID: mmeUEID, requestGeneration: requestGeneration, imei: normalizedIMEI, wire: newAsyncS6aWireState()}
 	if len(identity) == 16 {
 		pending.imeisv = identity
 	}
-	pending.timer = time.AfterFunc(h.s13Cfg.Timeout, func() {
-		if value, ok := h.pendingS13.LoadAndDelete(sessionID); ok {
-			p := value.(*pendingS13)
-			result := s13.Result{Err: fmt.Errorf("s13: ECA timeout"), IMEI: p.imei, IMEISV: p.imeisv}
-			result.Allowed = s13.Allow(h.s13Cfg, result)
-			h.log.Warn("s13: transaction removed", zap.String("session_id", sessionID), zap.Uint32("mme_ue_id", p.mmeUEID), zap.String("reason", "timeout"))
-			h.deliverS13Result(p.mmeUEID, result)
-		}
-	})
+	armTimeout := func() {
+		pending.timer = time.AfterFunc(h.s13Cfg.Timeout, func() {
+			if !pending.wire.wait() {
+				return
+			}
+			if value, ok := h.pendingS13.LoadAndDelete(sessionID); ok {
+				p := value.(*pendingS13)
+				finish, claimed := h.beginAsyncInvariantCallback(p.mmeUEID, "ECR", p.requestGeneration, true)
+				if !claimed {
+					return
+				}
+				defer finish()
+				result := s13.Result{Err: fmt.Errorf("s13: ECA timeout"), IMEI: p.imei, IMEISV: p.imeisv}
+				result.Allowed = s13.Allow(h.s13Cfg, result)
+				h.log.Warn("s13: transaction removed", zap.String("session_id", sessionID), zap.Uint32("mme_ue_id", p.mmeUEID), zap.String("reason", "timeout"))
+				h.deliverS13Result(p.mmeUEID, p.requestGeneration, result)
+			}
+		})
+	}
 	h.pendingS13.Store(sessionID, pending)
-	if _, err = m.WriteTo(selected.Connection); err != nil {
-		if value, ok := h.pendingS13.LoadAndDelete(sessionID); ok {
-			value.(*pendingS13).timer.Stop()
+	if !h.publishAsyncInvariantPending(mmeUEID, "ECR", requestGeneration) {
+		h.pendingS13.CompareAndDelete(sessionID, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
 		}
+		// ECA can win LoadAndDelete while the sender is making its pre-wire
+		// ownership decision. Always settle the immutable latch independently.
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ECR", requestGeneration)
+		return fmt.Errorf("s13: ECR owner cancelled before pending publication")
+	}
+	if !h.asyncRequestOwnerValid(mmeUEID, "ECR", requestGeneration) {
+		h.pendingS13.CompareAndDelete(sessionID, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ECR", requestGeneration)
+		return fmt.Errorf("s13: ECR owner cancelled before publication")
+	}
+	finishWire, admitted := h.beginAsyncRequestWire(mmeUEID, "ECR", requestGeneration)
+	if !admitted {
+		h.pendingS13.CompareAndDelete(sessionID, pending)
+		if pending.timer != nil {
+			pending.timer.Stop()
+		}
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ECR", requestGeneration)
+		return fmt.Errorf("s13: ECR owner cancelled before wire admission")
+	}
+	if err = h.writeAsyncRequestBounded(m, selected.Connection); err != nil {
+		finishWire(false)
+		h.pendingS13.CompareAndDelete(sessionID, pending)
+		pending.wire.complete(false)
+		h.cancelAsyncRequestOwner(mmeUEID, "ECR", requestGeneration)
 		h.reportTransactionFailure(selected)
 		return fmt.Errorf("s13: ECR write: %w", err)
 	}
+	armTimeout()
+	if !finishWire(true) {
+		h.pendingS13.CompareAndDelete(sessionID, pending)
+		pending.timer.Stop()
+		h.cancelAsyncRequestOwner(mmeUEID, "ECR", requestGeneration)
+		pending.wire.complete(false)
+		return fmt.Errorf("s13: ECR owner cancelled during wire write")
+	}
+	pending.wire.complete(true)
 	h.log.Info("s13: ECR sent", zap.String("session_id", sessionID), zap.Uint32("mme_ue_id", mmeUEID), zap.String("masked_imei", s13.MaskIMEI(normalizedIMEI)))
 	h.log.Debug("s13: ECR identity", zap.String("session_id", sessionID), zap.Uint32("mme_ue_id", mmeUEID), zap.String("imei", normalizedIMEI), zap.String("imeisv", pending.imeisv))
 	return nil
@@ -589,7 +1047,22 @@ func (h *Handlers) handleECA(_ diam.Conn, m *diam.Message) {
 		return
 	}
 	p := pending.(*pendingS13)
-	p.timer.Stop()
+	if p.wire != nil && !p.wire.wait() {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		h.log.Warn("s13: ECA arrived for request whose wire owner was cancelled", zap.String("session_id", string(sessionID)))
+		return
+	}
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	finish, claimed := h.beginAsyncInvariantCallback(p.mmeUEID, "ECR", p.requestGeneration, false)
+	if !claimed {
+		h.log.Warn("s13: ECA owner cancelled before callback", zap.String("session_id", string(sessionID)))
+		return
+	}
+	defer finish()
 	result := s13.DecodeECA(m)
 	result.IMEI, result.IMEISV = p.imei, p.imeisv
 	result.Allowed = s13.Allow(h.s13Cfg, result)
@@ -606,17 +1079,29 @@ func (h *Handlers) handleECA(_ diam.Conn, m *diam.Message) {
 		metrics.S13ChecksTotal.WithLabelValues("diameter_error").Inc()
 	}
 	h.log.Debug("s13: transaction removed", zap.String("session_id", string(sessionID)), zap.Uint32("mme_ue_id", p.mmeUEID), zap.String("reason", statusName))
-	h.deliverS13Result(p.mmeUEID, result)
+	h.deliverS13Result(p.mmeUEID, p.requestGeneration, result)
 }
 
-func (h *Handlers) deliverS13Result(mmeUEID uint32, result s13.Result) {
-	if receiver, ok := h.nas.(interface{ HandleS13Result(uint32, s13.Result) }); ok {
-		receiver.HandleS13Result(mmeUEID, result)
+func (h *Handlers) deliverS13Result(mmeUEID uint32, requestGeneration uint64, result s13.Result) {
+	if receiver, ok := h.nas.(interface {
+		HandleS13ResultGeneration(uint32, uint64, s13.Result)
+	}); ok {
+		receiver.HandleS13ResultGeneration(mmeUEID, requestGeneration, result)
 	}
 }
 
 func (h *Handlers) selectPeer(realm string) (*peer.Peer, error) {
+	if h.selectPeerOverride != nil {
+		return h.selectPeerOverride(appIDS6a, realm)
+	}
 	return h.peers.SelectPeer(appIDS6a, realm)
+}
+
+func (h *Handlers) selectApplicationPeer(applicationID uint32, realm string) (*peer.Peer, error) {
+	if h.selectPeerOverride != nil {
+		return h.selectPeerOverride(applicationID, realm)
+	}
+	return h.peers.SelectPeer(applicationID, realm)
 }
 
 func (h *Handlers) reportTransactionFailure(selected *peer.Peer) {
@@ -647,16 +1132,24 @@ func (h *Handlers) handleDPR(c diam.Conn, m *diam.Message) {
 		zap.String("remote_addr", c.RemoteAddr().String()))
 
 	ans := m.Answer(diam.Success)
-	ans.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginHost))
-	ans.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginRealm))
+	ans.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginHost))
+	ans.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginRealm))
 	if _, err := ans.WriteTo(c); err != nil {
 		h.log.Warn("s6a: DPA write failed", zap.Error(err))
 	}
 	c.Close()
 }
 
-// newSessionID generates a unique Session-ID.
+// moSessionID preserves the bounded service replay identity across SGd errors.
+func (h *Handlers) moSessionID(req *smsservice.MORequest) string {
+	if req.TransactionID != "" {
+		return h.diameterCfg.OriginHost + ";nas-mo;" + req.TransactionID
+	}
+	return h.newSessionID(req.IMSI)
+}
+
+// newSessionID generates a unique Session-ID for requests without replay state.
 func (h *Handlers) newSessionID(imsi string) string {
 	seq := h.sessionSeq.Add(1)
-	return fmt.Sprintf("%s;%s;%d", h.diameterCfg.OriginHost, imsi, seq)
+	return fmt.Sprintf("%s;%s;%d", h.nfCfg.OriginHost, imsi, seq)
 }

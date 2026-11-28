@@ -1,7 +1,10 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -127,6 +130,55 @@ func (s *Store) UpsertSessionRecoveryRecord(ctx context.Context, session *models
 		Columns:   []clause.Column{{Name: "imsi"}, {Name: "apn"}},
 		UpdateAll: true,
 	}).Create(session).Error
+}
+
+func (s *Store) ReconcileS11DrainProof(ctx context.Context, cutoff time.Time) (repository.S11DrainReconciliation, error) {
+	const markerPrefix = "__cleanup_pending_csr_"
+	var result repository.S11DrainReconciliation
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var newerUEs, newerSessions, malformedMarkers int64
+		if err := tx.Model(&models.UERecoveryRecord{}).
+			Where("updated_at IS NULL OR updated_at > ?", cutoff.UTC()).
+			Count(&newerUEs).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.SessionRecoveryRecord{}).
+			Where("updated_at IS NULL OR updated_at > ?", cutoff.UTC()).
+			Count(&newerSessions).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.SessionRecoveryRecord{}).
+			Where("session_state = ?", "CSR_UNKNOWN").
+			Where("apn IS NULL OR substr(apn, 1, ?) <> ? OR sgw_s11_teid IS NULL OR sgw_s11_teid <> 0 OR mme_s11_teid IS NULL OR mme_s11_teid <> 0 OR default_ebi IS NULL OR default_ebi <> 0 OR linked_ebi IS NULL OR linked_ebi <> 0", len(markerPrefix), markerPrefix).
+			Count(&malformedMarkers).Error; err != nil {
+			return err
+		}
+		if newerUEs != 0 || newerSessions != 0 || malformedMarkers != 0 {
+			return repository.ErrUncoveredS11RecoveryEvidence
+		}
+		terminalized := tx.Model(&models.UERecoveryRecord{}).
+			Where("updated_at <= ?", cutoff.UTC()).
+			Updates(map[string]interface{}{
+				"recovery_state":            models.RecoveryStateCleanedUp,
+				"terminal_cleanup_active":   false,
+				"terminal_cleanup_deadline": nil,
+				"mobile_reachable_deadline": nil,
+				"implicit_detach_deadline":  nil,
+				"stale_at":                  cutoff.UTC(),
+				"updated_at":                cutoff.UTC(),
+			})
+		if terminalized.Error != nil {
+			return terminalized.Error
+		}
+		retired := tx.Where("updated_at <= ?", cutoff.UTC()).Delete(&models.SessionRecoveryRecord{})
+		if retired.Error != nil {
+			return retired.Error
+		}
+		result.UERowsTerminalized = terminalized.RowsAffected
+		result.SessionRowsRetired = retired.RowsAffected
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	return result, err
 }
 
 func (s *Store) ListSessionRecoveryRecords(ctx context.Context, imsi string) ([]models.SessionRecoveryRecord, error) {

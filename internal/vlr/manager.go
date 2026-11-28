@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package vlr owns the MME side of the SGs interface (TS 29.118): one
 // outbound SCTP association per configured VLR, the node-level Reset
 // procedure (§5.8), and TAI-to-VLR selection. The wire codec lives in
@@ -40,6 +42,10 @@ type Handler interface {
 	// must move back to SGs-NULL, since the VLR has forgotten them (TS
 	// 29.118 §4.2.2 note, §5.8.3).
 	OnVLRReset(vlrName string)
+	// OnVLRAssociationLoss invalidates UE-level SGs transactions before a
+	// reconnect can reuse the same configured VLR name.  It is distinct from a
+	// VLR-originated Reset, but both end the previous association epoch.
+	OnVLRAssociationLoss(vlrName string)
 	// OnVLRAssociationUp fires once the node-level Reset procedure with a
 	// VLR completes in either direction (our Reset Indication was
 	// acknowledged, or we acknowledged the VLR's), meaning the association
@@ -225,6 +231,9 @@ func (m *Manager) onLoss(vlrName string, err error) {
 	a.confirmed = false
 	a.vlrReliable = false
 	a.mu.Unlock()
+	if m.handler != nil {
+		m.handler.OnVLRAssociationLoss(vlrName)
+	}
 	m.log.Warn("vlr: SCTP association lost", zap.String("vlr_name", vlrName), zap.Error(err))
 }
 

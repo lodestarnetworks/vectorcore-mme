@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package metrics
 
 import (
@@ -103,6 +105,12 @@ var (
 		Name:      "messages_total",
 		Help:      "Total GTPv2-C S11 messages, split by procedure and result.",
 	}, []string{"procedure", "result"})
+	S1ReplacementOutcomesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "mme",
+		Subsystem: "s1ap",
+		Name:      "replacement_outcomes_total",
+		Help:      "Logical S1 replacement outcomes by bounded protocol stage and result.",
+	}, []string{"stage", "result"})
 
 	// UE metrics
 	AttachedUEs = promauto.NewGauge(prometheus.GaugeOpts{

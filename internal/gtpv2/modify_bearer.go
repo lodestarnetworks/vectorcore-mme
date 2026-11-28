@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gtpv2
 
 import (
@@ -38,6 +40,10 @@ type ModifyBearerRequest struct {
 	MMEC_IP   net.IP
 	// CorrelationID is local-only state used to route asynchronous MBR responses.
 	CorrelationID string
+	// ExpectedMMES11TEID is local-only callback ownership metadata. A response
+	// must carry this MME control-plane TEID in its GTP header before it can
+	// authorize any access-path mutation.
+	ExpectedMMES11TEID uint32
 }
 
 type ModifyBearerResponse struct {
@@ -48,6 +54,12 @@ type ModifyBearerResponse struct {
 	BearerCause     uint8
 	SGWU_TEID       uint32
 	SGWU_IP         net.IP
+	// Local-only exact transaction metadata populated by the S11 client.
+	Peer               string
+	SeqNum             uint32
+	RequestedSGWCTEID  uint32
+	ExpectedMMES11TEID uint32
+	ResponseHeaderTEID uint32
 }
 
 // Encode returns the wire bytes for this MBR with the given sequence number.

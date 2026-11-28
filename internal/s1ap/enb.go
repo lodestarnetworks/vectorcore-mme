@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -14,10 +16,11 @@ type ENBContext struct {
 	// SupportedTAs is the complete topology advertised by the eNB. AcceptedTAs
 	// is the exact PLMN+TAC subset served by this MME and is used for local
 	// paging/PWS routing admission.
-	SupportedTAs  []SupportedTA
-	AcceptedTAs   []SupportedTA
-	RemoteAddr    string
-	SetupComplete bool
+	SupportedTAs     []SupportedTA
+	AcceptedTAs      []SupportedTA
+	RemoteAddr       string
+	AssociationEpoch uint64
+	SetupComplete    bool
 }
 
 // SupportedTA represents a Tracking Area supported by an eNB.

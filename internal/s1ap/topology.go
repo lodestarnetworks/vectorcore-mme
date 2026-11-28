@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 // S1 Setup topology helpers deliberately compare canonical MCC/MNC strings
@@ -82,10 +84,16 @@ func effectiveRoutingTAs(enb *ENBContext) []SupportedTA {
 	return enb.SupportedTAs
 }
 
-// validateInitialUETopology confirms that the received TAI and ECGI belong to
-// both this MME's served topology and the particular eNB's accepted topology.
-// The returned reason separates an unserved PLMN (CauseMisc unknown-PLMN) from
-// a logical inconsistency with an otherwise served eNB association.
+// validateInitialUETopology confirms that the selected TAI belongs to both this
+// MME's served topology and the particular eNB's accepted topology. In a MOCN
+// deployment the ECGI PLMN is the first PLMN in SIB1 and can therefore differ
+// from the selected PLMN carried in the TAI. Validate that physical-cell PLMN
+// against the eNB's Global eNB ID and full advertised topology instead of the
+// MME's served-TA list.
+//
+// The returned reason separates an unserved selected PLMN (CauseMisc
+// unknown-PLMN) from a logical inconsistency with an otherwise served eNB
+// association.
 func (s *Server) validateInitialUETopology(remote string, tai *ies.TAI, ecgi *ies.ECGI) (served bool, ok bool) {
 	if tai == nil || ecgi == nil {
 		return false, false
@@ -99,18 +107,25 @@ func (s *Server) validateInitialUETopology(remote string, tai *ies.TAI, ecgi *ie
 	}
 	enb := value.(*ENBContext)
 	enb.mu.Lock()
-	setupComplete := enb.SetupComplete
-	accepted := append([]SupportedTA(nil), enb.AcceptedTAs...)
-	enb.mu.Unlock()
-	if len(accepted) == 0 {
+	defer enb.mu.Unlock()
+	if len(enb.AcceptedTAs) == 0 {
 		// Only a successfully decoded S1 Setup populates AcceptedTAs. This
 		// keeps direct unit-handler invocations from claiming a live topology.
 		return true, true
 	}
-	if !s.servesTAI(tai.MCC, tai.MNC, tai.TAC) || !s.servesTAI(ecgi.MCC, ecgi.MNC, tai.TAC) {
+	if !s.servesTAI(tai.MCC, tai.MNC, tai.TAC) {
 		return false, false
 	}
-	return true, setupComplete && supportsTAI(accepted, tai.MCC, tai.MNC, tai.TAC) && supportsTAI(accepted, ecgi.MCC, ecgi.MNC, tai.TAC)
+	if !enb.SetupComplete || !supportsTAI(enb.AcceptedTAs, tai.MCC, tai.MNC, tai.TAC) {
+		return true, false
+	}
+	if ecgi.MCC != enb.GlobalENBID.MCC || ecgi.MNC != enb.GlobalENBID.MNC {
+		return true, false
+	}
+	if !supportsTAI(enb.SupportedTAs, ecgi.MCC, ecgi.MNC, tai.TAC) {
+		return true, false
+	}
+	return true, true
 }
 
 func topologySummary(tas []SupportedTA) []config.TAIItem {

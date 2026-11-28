@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -14,6 +16,7 @@ import (
 	"github.com/vectorcore/mme/internal/gateway"
 	"github.com/vectorcore/mme/internal/gtpv2"
 	s11teid "github.com/vectorcore/mme/internal/gtpv2/s11"
+	"github.com/vectorcore/mme/internal/metrics"
 	nas "github.com/vectorcore/mme/internal/nas"
 	"github.com/vectorcore/mme/internal/nas/esm"
 	"github.com/vectorcore/mme/internal/nas/security"
@@ -21,7 +24,40 @@ import (
 	"github.com/vectorcore/mme/internal/uecontext"
 )
 
-func canonicalizeRequestedAPN(requestedAPN string, ue *uecontext.Context) (canonical string, cfg uecontext.SubscriberAPNConfig, authorized bool) {
+func canonicalizeRequestedAPN(requestedAPN string, ue *uecontext.Context) (string, uecontext.SubscriberAPNConfig, bool) {
+	name, cfg, ok := subscribedAPN(requestedAPN, ue)
+	if ok || !isAuthorizedHomeUE(ue) || ue.SubscriberAPNConfigs == nil {
+		return name, cfg, ok
+	}
+	// For ordinary home service, the home APN-OI and short NI identify the same
+	// subscription. Preserve exact provisioned names and require the complete suffix.
+	short, operator, _ := strings.Cut(strings.ToLower(requestedAPN), ".")
+	if !ordinaryAPNRequest(requestedAPN) {
+		return name, cfg, false
+	}
+	home := ue.Roaming.HPLMN
+	mnc := home.MNC
+	if len(mnc) == 2 {
+		mnc = "0" + mnc
+	}
+	if operator != "mnc"+mnc+".mcc"+home.MCC+".gprs" {
+		return name, cfg, false
+	}
+	return subscribedAPN(short, ue)
+}
+
+func ordinaryAPNRequest(requested string) bool {
+	service, _, _ := strings.Cut(strings.ToLower(requested), ".")
+	return service == "internet" || service == "ims"
+}
+
+func isAuthorizedHomeUE(ue *uecontext.Context) bool {
+	r := ue.Roaming
+	return !r.IsRoaming && r.RoamingAllowed && r.HPLMN.Validate() == nil && r.HPLMN == r.ServingPLMN &&
+		strings.HasPrefix(ue.IMSI, r.HPLMN.IMSIPrefix())
+}
+
+func subscribedAPN(requestedAPN string, ue *uecontext.Context) (canonical string, cfg uecontext.SubscriberAPNConfig, authorized bool) {
 	if requestedAPN == "" {
 		return "", uecontext.SubscriberAPNConfig{}, false
 	}
@@ -61,10 +97,19 @@ func effectiveAPNOIReplacement(perAPN, subscriberLevel string) string {
 func selectedPDNTypeForRequest(policy, configuredType, requested uint8) uint8 {
 	switch policy {
 	case 0:
+		if requested == esm.PDNTypeIPv6 {
+			return 0
+		}
 		return esm.PDNTypeIPv4
 	case 1:
+		if requested == esm.PDNTypeIPv4 {
+			return 0
+		}
 		return esm.PDNTypeIPv6
 	case 2:
+		if requested == esm.PDNTypeIPv4 || requested == esm.PDNTypeIPv6 {
+			return requested
+		}
 		return esm.PDNTypeIPv4v6
 	case 3: // IPv4-or-IPv6: the UE's single-family request selects the family.
 		if requested == esm.PDNTypeIPv4 || requested == esm.PDNTypeIPv6 {
@@ -98,6 +143,59 @@ func negotiatedPDNTypeCause(requested, subscribedPolicy, networkSelected uint8, 
 	}
 }
 
+// ensureSharedS11TunnelLocked returns the UE-scoped S11 control-plane tunnel
+// used for an additional PDN connection. TS 29.274 models the MME/S-GW S11
+// tunnel as UE-scoped: the first PDN creates it with a zero GTP header TEID;
+// later PDNs address the existing S-GW TEID and repeat the same MME Sender
+// F-TEID. Keeping this resolution under the UE lock also makes a recovered
+// persisted LocalS11TEID authoritative instead of allocating a second one.
+func ensureSharedS11TunnelLocked(ue *uecontext.Context) (localTEID, sgwcTEID uint32, sgwAddr string) {
+	localTEID = ue.LocalS11TEID
+	sgwcTEID = ue.SGWC_TEID
+	sgwAddr = ue.SGWAddress
+
+	consider := func(pdn *uecontext.PDNContext) {
+		if pdn == nil {
+			return
+		}
+		if localTEID == 0 && pdn.LocalS11TEID != 0 {
+			localTEID = pdn.LocalS11TEID
+		}
+		if localTEID != 0 && pdn.LocalS11TEID != 0 && pdn.LocalS11TEID != localTEID {
+			return
+		}
+		if sgwcTEID == 0 && pdn.SGWC_TEID != 0 && (sgwAddr == "" || pdn.SGWAddress == "" || pdn.SGWAddress == sgwAddr) {
+			sgwcTEID = pdn.SGWC_TEID
+		}
+		if sgwAddr == "" && pdn.SGWAddress != "" && (sgwcTEID == 0 || pdn.SGWC_TEID == 0 || pdn.SGWC_TEID == sgwcTEID) {
+			sgwAddr = pdn.SGWAddress
+		}
+	}
+
+	// Prefer the legacy/default PDN because the UE-level S11 fields mirror it.
+	consider(ue.PDNs[ue.APN])
+	for _, pdn := range sortedPDNContextsLocked(ue) {
+		consider(pdn)
+	}
+	if sgwAddr == "" {
+		if ip := ue.SGWC_IP; len(ip) != 0 {
+			sgwAddr = net.JoinHostPort(ip.String(), "2123")
+		}
+	}
+
+	if localTEID == 0 {
+		localTEID = s11teid.AllocateTEID()
+	}
+	ue.LocalS11TEID = localTEID
+	if ue.SGWC_TEID == 0 {
+		ue.SGWC_TEID = sgwcTEID
+	}
+	if ue.SGWAddress == "" {
+		ue.SGWAddress = sgwAddr
+	}
+	return localTEID, sgwcTEID, sgwAddr
+}
+
 // imsDefaultBearerOptionalIEs selects the legacy inter-system mobility
 // parameters only for the IMS signalling APN with its standardized QCI 5.
 // This is APN/bearer policy, not a handset compatibility condition; all other
@@ -117,6 +215,25 @@ func (s *Server) processESM(ue *uecontext.Context, result *nas.DecodeResult, log
 			zap.Error(err),
 			zap.String("plain_nas_hex", hex.EncodeToString(result.Plain)))
 		return nil
+	}
+
+	if msg.Header.MessageType == esm.MsgESMInformationResponse {
+		resp, decodeErr := esm.DecodeESMInformationResponse(result.Plain)
+		if decodeErr != nil {
+			ue.Lock()
+			initialPending := ue.InitialESMInformation != nil
+			ue.Unlock()
+			if initialPending {
+				// PCO can contain credentials. Malformed initial responses must
+				// not fall through to the baseline raw ESM logger either.
+				log.Warn("s1ap: malformed initial Attach ESM Information Response", zap.Int("nas_length", len(result.Plain)))
+				return nil
+			}
+		} else {
+			if handled, handleErr := s.handleInitialAttachESMInformationResponse(ue, resp, result.SecHeaderType, log); handled {
+				return handleErr
+			}
+		}
 	}
 
 	esmLog := log.With(
@@ -257,6 +374,15 @@ func (s *Server) handleESMStatus(ue *uecontext.Context, result *nas.DecodeResult
 }
 
 func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PDNConnectivityRequest, log *zap.Logger) error {
+	if esm.IsEmergencyRequestType(req.RequestType) {
+		log.Warn("s1ap: emergency PDN Connectivity Request rejected: emergency service unsupported",
+			zap.Uint8("request_type", req.RequestType),
+			zap.Uint8("pti", req.ProcedureTransactionID),
+			zap.Uint8("esm_cause", esm.ESMCauseServiceOptionNotSupported))
+		metrics.NASProceduresTotal.WithLabelValues("EmergencyPDNConnectivity", "reject").Inc()
+		return s.sendESMReject(ue, req.ProcedureTransactionID, esm.ESMCauseServiceOptionNotSupported, log)
+	}
+
 	requestedAPN := req.APN
 	ue.Lock()
 	if req.ESMInformationRequired {
@@ -269,11 +395,12 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 			return s.sendESMReject(ue, req.ProcedureTransactionID, esm.ESMCauseInsufficientResources, log)
 		}
 		ue.PendingPDN = &uecontext.PDNContext{
-			APN:                    requestedAPN,
-			ProcedureTransactionID: req.ProcedureTransactionID,
-			PDNType:                req.PDNType,
-			UEPCO:                  append([]byte(nil), req.PCO...),
-			State:                  "esm-information-pending",
+			APN:                     requestedAPN,
+			ConnectivityRequestType: req.RequestType,
+			ProcedureTransactionID:  req.ProcedureTransactionID,
+			PDNType:                 req.PDNType,
+			UEPCO:                   append([]byte(nil), req.PCO...),
+			State:                   "esm-information-pending",
 		}
 		ue.Unlock()
 		if err := s.sendProtectedNAS(ue, esm.EncodeESMInformationRequest(req.ProcedureTransactionID), "ESM Information Request"); err != nil {
@@ -300,11 +427,11 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 	if ue.SubscriberAPNConfigs == nil && authorized && apnCfg.ServiceSelection == "" {
 		apnCfg = uecontext.SubscriberAPNConfig{ServiceSelection: requestedAPN}
 	}
-	mmeID := ue.MMEUES1APID
 	imsi := ue.IMSI
 	msisdn := ue.MSISDN
 	subscriberAPNOIReplacement := ue.SubscriberAPNOIReplacement
 	roamingState := ue.Roaming
+	gatewayRemote, gatewayEpoch := ue.ENBGlobalID, ue.S1AssociationEpoch
 	subscribedAPNs := append([]string(nil), ue.SubscriberAPNs...)
 	ecgieci := ue.ECGIECI
 	var ulitac uint16
@@ -330,6 +457,7 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 	}
 	ebi := allocateDefaultBearerIDLocked(ue)
 	pendingReservationID := pendingPDNReservationID(ue, req.ProcedureTransactionID, requestedAPN)
+	reservedAt := time.Now()
 	if ebi != 0 {
 		if ue.EBIReservations == nil {
 			ue.EBIReservations = make(map[uint8]uecontext.EBIReservation)
@@ -337,10 +465,20 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 		ue.EBIReservations[ebi] = uecontext.EBIReservation{
 			EBI:           ebi,
 			TransactionID: pendingReservationID,
-			ReservedAt:    time.Now(),
+			ReservedAt:    reservedAt,
 		}
 	}
 	ue.Unlock()
+	reservationTransferred := false
+	defer func() {
+		if !reservationTransferred && ebi != 0 {
+			ue.Lock()
+			if current, exists := ue.EBIReservations[ebi]; exists && current.TransactionID == pendingReservationID && current.ReservedAt == reservedAt {
+				delete(ue.EBIReservations, ebi)
+			}
+			ue.Unlock()
+		}
+	}()
 
 	log.Info("s1ap: PDN Connectivity Request received",
 		zap.String("requested_apn", requestedAPN),
@@ -368,6 +506,9 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 
 	effectiveAPNOIReplacement := effectiveAPNOIReplacement(apnCfg.APNOIReplacement, subscriberAPNOIReplacement)
 
+	ue.Lock()
+	localTEID, sgwcTEID, establishedSGWAddr := ensureSharedS11TunnelLocked(ue)
+	ue.Unlock()
 	plmn := s.buildPLMN()
 	if roamingState.IsRoaming {
 		encoded, err := security.EncodePLMN(roamingState.ServingPLMN.MCC, roamingState.ServingPLMN.MNC)
@@ -377,16 +518,21 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 		copy(plmn[:], encoded)
 	}
 	localIP := net.IP(s.s11LocalIP)
-	sgwAddr := ""
+	sgwAddr := establishedSGWAddr
 	pgwIP := net.IP(s.pgwIP)
 	pgwSource := "static"
+	localBreakout := false
+	gatewayENBID := s.gatewayGlobalENBID(gatewayRemote, gatewayEpoch)
 	if s.gatewaySel != nil {
 		selCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		sgwSel, err := s.gatewaySel.SelectSGWFor(selCtx, ulitac, roamingState.ServingPLMN)
-		if err != nil {
-			log.Warn("s1ap: SGW selection failed for PDN request", zap.Error(err))
-			return s.sendESMReject(ue, req.ProcedureTransactionID, esm.ESMCauseRequestRejectedUnspecified, log)
+		if sgwAddr == "" {
+			sgwSel, err := s.gatewaySel.SelectSGWForSite(selCtx, gateway.SGWRequest{ServingTAC: ulitac, ServingPLMN: roamingState.ServingPLMN, GlobalENBID: gatewayENBID})
+			if err != nil {
+				log.Warn("s1ap: SGW selection failed for PDN request", zap.Error(err))
+				return s.sendESMReject(ue, req.ProcedureTransactionID, esm.ESMCauseRequestRejectedUnspecified, log)
+			}
+			sgwAddr = sgwSel.UDPAddr()
 		}
 		gtwCfg := gateway.APNConfiguration{
 			ContextIdentifier:   apnCfg.ContextIdentifier,
@@ -394,6 +540,7 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 			MIPHomeAgentAddress: apnCfg.MIPHomeAgentAddress,
 			MIPHomeAgentHost:    apnCfg.MIPHomeAgentHost,
 			PDNGWAllocationType: apnCfg.PDNGWAllocationType,
+			VPLMNAddressAllowed: apnCfg.VPLMNAddressAllowed,
 			APNOIReplacement:    effectiveAPNOIReplacement,
 		}
 		iface := gateway.LogicalInterfaceS5
@@ -403,35 +550,31 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 			}
 			iface = gateway.LogicalInterfaceS8
 		}
-		pgwSel, err := s.gatewaySel.SelectPGWFor(selCtx, gateway.PGWRequest{APN: requestedAPN, HPLMN: roamingState.HPLMN, ServingPLMN: roamingState.ServingPLMN, ServingTAC: ulitac, Interface: iface, APNConfig: &gtwCfg, APNOIReplacement: effectiveAPNOIReplacement})
+		pgwSel, err := s.gatewaySel.SelectPGWFor(selCtx, gateway.PGWRequest{APN: requestedAPN, HPLMN: roamingState.HPLMN, ServingPLMN: roamingState.ServingPLMN, ServingTAC: ulitac, GlobalENBID: gatewayENBID, SGWAddress: sgwAddr, Interface: iface, APNConfig: &gtwCfg, APNOIReplacement: effectiveAPNOIReplacement, Handover: req.RequestType == esm.RequestTypeHandover})
 		if err != nil {
 			log.Warn("s1ap: PGW selection failed for PDN request", zap.Error(err))
 			return s.sendESMReject(ue, req.ProcedureTransactionID, esm.ESMCauseMissingOrUnknownAPN, log)
 		}
-		sgwAddr = sgwSel.UDPAddr()
 		pgwIP = pgwSel.Address
 		pgwSource = pgwSel.Source
+		localBreakout = pgwSel.Source == gateway.SourceLocalBreakout
 		_ = iface
 	}
 
-	// TS 29.274 §4.1: one pair of S11 TEID-Cs per UE. An additional PDN on
-	// the S-GW that already serves the UE reuses that tunnel.
-	ue.Lock()
-	localTEID, sgwcHeaderTEID, reuseS11 := existingS11TunnelLocked(ue, sgwAddr)
-	ue.Unlock()
-	if !reuseS11 {
-		localTEID = s11teid.AllocateTEID()
+	selectedType, effectivePolicy, rejectCause := s.selectServicePDNTypeForSubscriber(imsi, requestedAPN, roamingState.IsRoaming, apnCfg.QCI, apnCfg.PDNTypePolicy, apnCfg.PDNType, req.PDNType, req.PCO)
+	if rejectCause != 0 {
+		return s.sendESMReject(ue, req.ProcedureTransactionID, rejectCause, log)
 	}
-
 	pdn := &uecontext.PDNContext{
 		APN:                     requestedAPN,
 		SelectedPGW:             append(net.IP(nil), pgwIP...),
 		PGWSelectionSource:      pgwSource,
 		ProcedureTransactionID:  req.ProcedureTransactionID,
-		PDNType:                 selectedPDNTypeForRequest(apnCfg.PDNTypePolicy, apnCfg.PDNType, req.PDNType),
+		PDNType:                 selectedType,
+		IMSIPv6Allowed:          requestedAPN == "ims" && apnCfg.QCI == 5 && (selectedType == gtpv2.PDNTypeIPv4v6 || selectedType == gtpv2.PDNTypeIPv6),
 		RequestedPDNType:        req.PDNType,
 		SubscribedPDNType:       apnCfg.PDNType,
-		SubscribedPDNTypePolicy: apnCfg.PDNTypePolicy,
+		SubscribedPDNTypePolicy: effectivePolicy,
 		DefaultEBI:              ebi,
 		QCI:                     apnCfg.QCI,
 		ARPPriority:             apnCfg.ARPPriority,
@@ -446,11 +589,15 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 	}
 	if roamingState.IsRoaming {
 		pdn.LogicalPGWInterface, pdn.PGWHPLMN, pdn.APNOIReplacement = uecontext.LogicalPGWInterfaceS8, roamingState.HPLMN, effectiveAPNOIReplacement
+		if localBreakout {
+			pdn.LogicalPGWInterface = uecontext.LogicalPGWInterfaceS5
+		}
 	} else {
 		pdn.LogicalPGWInterface = uecontext.LogicalPGWInterfaceS5
 	}
 	ue.Lock()
 	ue.PendingPDN = pdn
+	reservationTransferred = true
 	ue.Unlock()
 
 	csr := &gtpv2.CreateSessionRequest{
@@ -460,9 +607,9 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 		APN:                     requestedAPN,
 		RATType:                 gtpv2.RATTypeEUTRAN,
 		ServingNetwork:          plmn,
+		SGWC_TEID:               sgwcTEID,
 		LocalS11TEID:            localTEID,
 		LocalS11IP:              localIP,
-		SGWC_TEID:               sgwcHeaderTEID,
 		PGWIP:                   pgwIP,
 		ULIPLMN:                 plmn,
 		ULITAC:                  ulitac,
@@ -477,7 +624,7 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 		UplinkAMBRKbps:          apnCfg.APNAMBRUp,
 		DownlinkAMBRKbps:        apnCfg.APNAMBRDown,
 	}
-	if err := s.s11.SendCSR(mmeID, csr); err != nil {
+	if err := s.dispatchOwnedCreateSession(ue, pdn, csr); err != nil {
 		ue.Lock()
 		if ue.PendingPDN == pdn {
 			ue.PendingPDN = nil
@@ -491,42 +638,9 @@ func (s *Server) handlePDNConnectivityRequest(ue *uecontext.Context, req *esm.PD
 		zap.String("apn", requestedAPN),
 		zap.Uint8("default_ebi", ebi),
 		zap.Uint32("local_teid", localTEID),
-		zap.Uint32("sgwc_header_teid", sgwcHeaderTEID),
-		zap.Bool("s11_tunnel_reused", reuseS11),
+		zap.Uint32("sgwc_teid", sgwcTEID),
 		zap.String("selected_pgw", pgwIP.String()))
 	return nil
-}
-
-// existingS11TunnelLocked returns the UE's established S11 tunnel towards
-// sgwAddr: the MME's local TEID and the S-GW's TEID. The default PDN is
-// preferred; ok is false when the UE has no established tunnel to that S-GW.
-func existingS11TunnelLocked(ue *uecontext.Context, sgwAddr string) (localTEID, sgwcTEID uint32, ok bool) {
-	samePeer := func(addr string) bool {
-		return addr == sgwAddr || sameGTPCPeer(addr, sgwAddr)
-	}
-	candidates := make([]*uecontext.PDNContext, 0, len(ue.PDNs))
-	if pdn := ue.PDNs[ue.APN]; pdn != nil {
-		candidates = append(candidates, pdn)
-	}
-	apns := make([]string, 0, len(ue.PDNs))
-	for apn := range ue.PDNs {
-		if apn != ue.APN {
-			apns = append(apns, apn)
-		}
-	}
-	sort.Strings(apns)
-	for _, apn := range apns {
-		candidates = append(candidates, ue.PDNs[apn])
-	}
-	for _, pdn := range candidates {
-		if pdn != nil && pdn.LocalS11TEID != 0 && pdn.SGWC_TEID != 0 && samePeer(pdn.SGWAddress) {
-			return pdn.LocalS11TEID, pdn.SGWC_TEID, true
-		}
-	}
-	if ue.LocalS11TEID != 0 && ue.SGWC_TEID != 0 && samePeer(ue.SGWAddress) {
-		return ue.LocalS11TEID, ue.SGWC_TEID, true
-	}
-	return 0, 0, false
 }
 
 func (s *Server) handleESMInformationResponse(ue *uecontext.Context, resp *esm.ESMInformationResponse, log *zap.Logger) error {
@@ -552,9 +666,12 @@ func (s *Server) handleESMInformationResponse(ue *uecontext.Context, resp *esm.E
 		EPSBearerID:            resp.EPSBearerID,
 		ProcedureTransactionID: resp.ProcedureTransactionID,
 		PDNType:                pending.PDNType,
-		RequestType:            1,
+		RequestType:            pending.ConnectivityRequestType,
 		APN:                    resp.APN,
 		PCO:                    append([]byte(nil), pending.UEPCO...),
+	}
+	if req.RequestType == 0 {
+		req.RequestType = esm.RequestTypeInitial
 	}
 	if len(resp.PCO) > 0 {
 		req.PCO = append([]byte(nil), resp.PCO...)
@@ -574,6 +691,7 @@ func (s *Server) handleStandaloneBearerAccept(ue *uecontext.Context, accept *esm
 	ue.Lock()
 	for _, pdn := range ue.PDNs {
 		if pdn.DefaultEBI == accept.EPSBearerID {
+			acceptedIMSDefaultBearer := strings.EqualFold(pdn.APN, "ims")
 			stopDefaultT3485Locked(ue, pdn)
 			pdn.NASAccepted = true
 			if pdn.ERABEstablished && pdn.ModifyBearerAccepted {
@@ -591,6 +709,9 @@ func (s *Server) handleStandaloneBearerAccept(ue *uecontext.Context, accept *esm
 				zap.String("pco_hex", hex.EncodeToString(accept.PCO)))
 			ue.Unlock()
 			s.maybeAdvanceDefaultBearer(ue, accept.EPSBearerID, "nas-accept", log)
+			if acceptedIMSDefaultBearer {
+				s.trySendPendingAttachEMMInformation(ue, "secondary-ims-accept", log)
+			}
 			return nil
 		}
 	}
@@ -742,7 +863,9 @@ func (s *Server) handlePendingPDNCSRResult(ue *uecontext.Context, resp *gtpv2.Cr
 		}
 		releasePendingPDNReservationLocked(ue, pdn)
 		ue.Unlock()
-		_ = s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log)
+		if sendErr := s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log); sendErr != nil {
+			return
+		}
 		return
 	}
 	if !gtpv2.IsAcceptedCause(resp.Cause) {
@@ -756,7 +879,9 @@ func (s *Server) handlePendingPDNCSRResult(ue *uecontext.Context, resp *gtpv2.Cr
 		}
 		releasePendingPDNReservationLocked(ue, pdn)
 		ue.Unlock()
-		_ = s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedBySGW, log)
+		if sendErr := s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedBySGW, log); sendErr != nil {
+			return
+		}
 		return
 	}
 	if resp.EBI == 0 {
@@ -768,10 +893,29 @@ func (s *Server) handlePendingPDNCSRResult(ue *uecontext.Context, resp *gtpv2.Cr
 		}
 		releasePendingPDNReservationLocked(ue, pdn)
 		ue.Unlock()
-		_ = s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log)
+		if sendErr := s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log); sendErr != nil {
+			return
+		}
 		return
 	}
 
+	address, addressErr := assignedPendingPDNAddress(pdn, resp)
+	if addressErr != nil {
+		log.Warn("s1ap: invalid PDN allocation", zap.Error(addressErr))
+		cleanup := s.prepareDetachedCreateSessionCleanup(&pendingCreateSession{
+			MMEUEID: ue.MMEUES1APID, SGWAddress: pdn.SGWAddress,
+			MMES11TEID: pdn.LocalS11TEID, DefaultEBI: pdn.DefaultEBI,
+		}, resp)
+		ue.Lock()
+		if ue.PendingPDN == pdn {
+			ue.PendingPDN = nil
+		}
+		releasePendingPDNReservationLocked(ue, pdn)
+		ue.Unlock()
+		s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log)
+		s.dispatchDetachedCreateSessionCleanup(cleanup)
+		return
+	}
 	ue.Lock()
 	if pdn.DefaultEBI != resp.EBI {
 		releasePendingPDNReservationLocked(ue, pdn)
@@ -790,36 +934,50 @@ func (s *Server) handlePendingPDNCSRResult(ue *uecontext.Context, resp *gtpv2.Cr
 	pdn.SGWU_TEID = resp.SGWU_TEID
 	pdn.SGWU_IP = append(net.IP(nil), resp.SGWU_IP...)
 	pdn.UEIPv4 = append(net.IP(nil), resp.UEIPv4...)
-	pdn.NetworkPDNType = resp.PDNType
+	pdn.UEIPv6 = append(net.IP(nil), resp.UEIPv6...)
+	pdn.IPv6PrefixLength = resp.IPv6PrefixLength
+	pdn.NetworkPDNType = address.PDNType
 	pdn.PGWPCO = append([]byte(nil), resp.PCO...)
 	pdn.State = "activating"
 	pdn.SessionCreatedAt = time.Now()
 	pdn.LastSuccessfulS11Procedure = "create-session-response"
-	if ue.PDNs == nil {
-		ue.PDNs = make(map[string]*uecontext.PDNContext)
+	if publishErr := s.installS11PDNLocked(ue, pdn.APN, pdn); publishErr != nil {
+		// The SGW accepted this session, but it cannot become an inbound owner.
+		// Retain it only for terminal DSR cleanup and close the UE admission gate.
+		if ue.PDNs == nil {
+			ue.PDNs = make(map[string]*uecontext.PDNContext)
+		}
+		ue.PDNs[pdn.APN] = pdn
+		ue.PendingPDN = nil
+		releasePendingPDNReservationLocked(ue, pdn)
+		ue.Unlock()
+		log.Error("s1ap: accepted IMS Create Session conflicts with exact S11 owner; detaching",
+			zap.Error(publishErr), zap.String("peer", pdn.SGWAddress), zap.Uint32("local_teid", pdn.LocalS11TEID))
+		s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log)
+		s.requestNetworkDetach(ue)
+		return
 	}
-	ue.PDNs[pdn.APN] = pdn
 	ue.PendingPDN = nil
 	releasePendingPDNReservationLocked(ue, pdn)
 	ue.Unlock()
 
-	esmAPN := s.apnForIMSDefaultBearerNAS(pdn.APN)
+	s.promotePendingCreateBearerS11OwnersForPDN(ue, pdn)
+
+	esmAPN := s.apnForIMSDefaultBearerNAS(pdn.APN, pdn.PGWHPLMN)
 	if pdn.QCI == 0 {
 		log.Error("s1ap: refusing default bearer activation without subscribed QCI", zap.String("apn", pdn.APN), zap.Uint8("ebi", pdn.DefaultEBI))
 		return
 	}
-	downgradeCause := negotiatedPDNTypeCause(pdn.RequestedPDNType, pdn.SubscribedPDNTypePolicy, pdn.NetworkPDNType, pdn.UEIPv4)
+	downgradeCause := pdnNegotiationCause(pdn.RequestedPDNType, pdn.SubscribedPDNTypePolicy, pdn.NetworkPDNType, resp.Cause)
 	optionalIEs := imsDefaultBearerOptionalIEs(pdn.APN, pdn.QCI, pdn.APNAMBRUp, pdn.APNAMBRDown)
-	activate := esm.EncodePDNConnectivityAcceptWithQoSAndCauseAndOptionalIEs(pti, esmAPN, pdn.DefaultEBI, pdn.UEIPv4, pdn.QCI, pdn.APNAMBRUp, pdn.APNAMBRDown, downgradeCause, pdn.PGWPCO, optionalIEs)
-	protected, _, err := s.protectNAS(ue, activate)
-	if err != nil {
-		log.Warn("s1ap: failed to protect IMS Activate Default EPS Bearer Context Request",
-			zap.String("apn", pdn.APN),
-			zap.Uint8("ebi", pdn.DefaultEBI),
-			zap.Error(err))
+	activate, encodeErr := esm.EncodePDNConnectivityAcceptWithPDNAddress(pti, esmAPN, pdn.DefaultEBI, address, pdn.QCI, pdn.APNAMBRUp, pdn.APNAMBRDown, downgradeCause, pdn.PGWPCO, optionalIEs)
+	if encodeErr != nil {
+		log.Error("s1ap: cannot encode allocated PDN address", zap.Error(encodeErr))
+		s.sendESMReject(ue, pti, esm.ESMCauseRequestRejectedUnspecified, log)
+		s.sendDeleteSessionForPDN(ue, pdn.DefaultEBI, log)
 		return
 	}
-	s.stageInitialIMSDefaultERABActivation(ue, pdn, activate, protected, log)
+	s.stageInitialIMSDefaultERABActivation(ue, pdn, activate, log)
 	log.Info("s1ap: IMS Activate Default EPS Bearer Context Request constructed and queued for E-RAB setup",
 		zap.String("apn", pdn.APN),
 		zap.String("canonical_apn", esmAPN),
@@ -875,12 +1033,103 @@ func (s *Server) sendBearerResourceModificationReject(ue *uecontext.Context, pti
 }
 
 func (s *Server) sendProtectedNAS(ue *uecontext.Context, plain []byte, name string) error {
+	return s.sendProtectedNASWithGuard(ue, plain, name, nil)
+}
+
+// sendProtectedNASWithGuard evaluates guard only with UE locked. It pins a
+// procedure-owned message at operation admission, encoding and each FIFO/egress
+// boundary. The default wrapper preserves existing standalone NAS behavior.
+func (s *Server) sendProtectedNASWithGuard(ue *uecontext.Context, plain []byte, name string, guard func(*uecontext.Context) bool) error {
+	guardOK := func(candidate *uecontext.Context) bool { return guard == nil || guard(candidate) }
+
+	if ue == nil {
+		return fmt.Errorf("protect NAS: nil UE")
+	}
+	ue.Lock()
 	mmeID := ue.MMEUES1APID
-	protected, dlCount, err := s.protectNAS(ue, plain)
+	ue.Unlock()
+	owner, bindingGeneration, release, ok := s.beginAsyncUEOperation(mmeID, "protected-nas-egress", func(candidate *uecontext.Context) bool {
+		return candidate == ue && hasActiveS1BindingLocked(candidate) && guardOK(candidate)
+	})
+	if !ok {
+		return fmt.Errorf("protect NAS: UE %d has no live S1 operation owner", mmeID)
+	}
+	defer release()
+	owner.S1ProcedureDispatchMu.Lock()
+	defer owner.S1ProcedureDispatchMu.Unlock()
+
+	s.s1ReplacementMu.Lock()
+	owner.Lock()
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeID)
+	if !indexedOK || indexed != owner || owner != ue || owner.S1BindingGeneration != bindingGeneration ||
+		owner.S1ResetPending || owner.S1TerminalRemovalPending || !hasActiveS1BindingLocked(owner) || !guardOK(owner) {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return fmt.Errorf("protect NAS: UE %d binding changed before egress", mmeID)
+	}
+	dlCount := uint32(owner.DLNASCount)
+	protected, err := nas.EncodeIntegrityAndCiphered(plain, owner.IntAlg, owner.EncAlg, owner.KNASint, owner.KNASenc, dlCount)
+	if err != nil {
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return fmt.Errorf("protect NAS: %w", err)
+	}
+	enbAddr, associationEpoch, msg, err := s.buildDownlinkNASForUELocked(owner, protected)
+	owner.Unlock()
+	s.s1ReplacementMu.Unlock()
 	if err != nil {
 		return err
 	}
-	if err := s.SendDownlinkNAS(mmeID, protected); err != nil {
+	// The operation lifetime and S1 operation count exclude Remove, Reset and
+	// replacement while the confirmed write is in flight. Only procedure
+	// metadata depends on confirmed success; the security COUNT was consumed
+	// before submission and cannot be rolled back after an ambiguous failure.
+	err = s.sendToAssociationConfirmedWithAdmissionCallbacksAndCommit(enbAddr, associationEpoch, msg, s1ReplacementSCTPWriteTimeout, func() error {
+		s.s1ReplacementMu.Lock()
+		owner.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeID)
+		valid := indexedOK && indexed == owner && owner.S1BindingGeneration == bindingGeneration &&
+			owner.ENBGlobalID == enbAddr && owner.S1AssociationEpoch == associationEpoch &&
+			uint32(owner.DLNASCount) == dlCount && !owner.S1ResetPending && !owner.S1TerminalRemovalPending && guardOK(owner)
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if !valid {
+			return fmt.Errorf("protect NAS: UE %d changed before exact FIFO admission", mmeID)
+		}
+		return nil
+	}, func() error {
+		s.s1ReplacementMu.Lock()
+		owner.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeID)
+		valid := indexedOK && indexed == owner && owner.S1BindingGeneration == bindingGeneration &&
+			owner.ENBGlobalID == enbAddr && owner.S1AssociationEpoch == associationEpoch &&
+			uint32(owner.DLNASCount) == dlCount && guardOK(owner)
+		if valid {
+			owner.DLNASCount.Increment()
+		}
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if !valid {
+			return fmt.Errorf("protect NAS: UE %d changed at exact FIFO admission", mmeID)
+		}
+		return nil
+	}, func() error {
+		s.s1ReplacementMu.Lock()
+		owner.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeID)
+		if !indexedOK || indexed != owner || owner.S1BindingGeneration != bindingGeneration ||
+			owner.ENBGlobalID != enbAddr || owner.S1AssociationEpoch != associationEpoch ||
+			uint32(owner.DLNASCount) != dlCount+1 || owner.S1ResetPending || owner.S1TerminalRemovalPending || !guardOK(owner) {
+			owner.Unlock()
+			s.s1ReplacementMu.Unlock()
+			return fmt.Errorf("protect NAS: UE %d changed after confirmed egress", mmeID)
+		}
+		owner.LastDownlinkNASMessage = name
+		owner.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	s.log.Debug("s1ap: sending protected downlink NAS",
@@ -889,10 +1138,104 @@ func (s *Server) sendProtectedNAS(ue *uecontext.Context, plain []byte, name stri
 		zap.Uint32("nas_downlink_count", dlCount),
 		zap.String("plain_nas_hex", hex.EncodeToString(plain)),
 		zap.String("protected_nas_hex", hex.EncodeToString(protected)))
+	return nil
+}
+
+// sendPreparedProtectedNASOwned submits a protected NAS PDU which was encoded
+// with expectedDLCount by an already-admitted UE operation. It retires the
+// count before the exact-association FIFO boundary and never rolls it back: a
+// subsequent syscall error can be delivery-ambiguous. Procedure metadata is
+// committed only after the kernel write is confirmed.
+func (s *Server) sendPreparedProtectedNASOwned(ue *uecontext.Context, protected []byte, expectedDLCount uint32, name string) error {
+	return s.sendPreparedProtectedNASOwnedAndCommit(ue, protected, expectedDLCount, name, nil)
+}
+
+// sendPreparedProtectedNASOwnedAndCommit extends the exact protected-NAS
+// receipt with a tiny, no-I/O UE-state commit. The callback runs under the
+// association lifecycle read lease plus replacementMu -> UE, so association
+// loss/reconnect cannot interleave between the kernel receipt and publication.
+func (s *Server) sendPreparedProtectedNASOwnedAndCommit(ue *uecontext.Context, protected []byte, expectedDLCount uint32, name string, commit func(*uecontext.Context) error) error {
+	if ue == nil {
+		return fmt.Errorf("send prepared protected NAS: nil UE")
+	}
+	ue.S1ProcedureDispatchMu.Lock()
+	defer ue.S1ProcedureDispatchMu.Unlock()
+
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
-	ue.DLNASCount.Increment()
-	ue.LastDownlinkNASMessage = name
+	mmeUEID := ue.MMEUES1APID
+	indexed, indexedOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !indexedOK || indexed != ue || ue.S1AssociationOperations == 0 ||
+		ue.S1ResetPending || ue.S1TerminalRemovalPending || !hasActiveS1BindingLocked(ue) ||
+		uint32(ue.DLNASCount) != expectedDLCount {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		return fmt.Errorf("send prepared protected NAS: UE %d owner or count changed", mmeUEID)
+	}
+	bindingGeneration := ue.S1BindingGeneration
+	enbAddr, associationEpoch, msg, err := s.buildDownlinkNASForUELocked(ue, protected)
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := s.sendToAssociationConfirmedWithAdmissionCallbacksAndCommit(enbAddr, associationEpoch, msg, s1ReplacementSCTPWriteTimeout, func() error {
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeUEID)
+		valid := indexedOK && indexed == ue && ue.S1AssociationOperations > 0 &&
+			ue.S1BindingGeneration == bindingGeneration && ue.ENBGlobalID == enbAddr &&
+			ue.S1AssociationEpoch == associationEpoch && uint32(ue.DLNASCount) == expectedDLCount &&
+			!ue.S1ResetPending && !ue.S1TerminalRemovalPending
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if !valid {
+			return fmt.Errorf("send prepared protected NAS: UE %d changed before FIFO admission", mmeUEID)
+		}
+		return nil
+	}, func() error {
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeUEID)
+		valid := indexedOK && indexed == ue && ue.S1AssociationOperations > 0 &&
+			ue.S1BindingGeneration == bindingGeneration && ue.ENBGlobalID == enbAddr &&
+			ue.S1AssociationEpoch == associationEpoch && uint32(ue.DLNASCount) == expectedDLCount
+		if valid {
+			ue.DLNASCount.Increment()
+		}
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if !valid {
+			return fmt.Errorf("send prepared protected NAS: UE %d changed at FIFO admission", mmeUEID)
+		}
+		return nil
+	}, func() error {
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		indexed, indexedOK = s.ueManager.GetByMMEID(mmeUEID)
+		valid := indexedOK && indexed == ue && ue.S1AssociationOperations > 0 &&
+			ue.S1BindingGeneration == bindingGeneration && ue.ENBGlobalID == enbAddr &&
+			ue.S1AssociationEpoch == associationEpoch && uint32(ue.DLNASCount) == expectedDLCount+1 &&
+			!ue.S1ResetPending && !ue.S1TerminalRemovalPending
+		if valid {
+			if commit != nil {
+				if err := commit(ue); err != nil {
+					ue.Unlock()
+					s.s1ReplacementMu.Unlock()
+					return err
+				}
+			}
+			ue.LastDownlinkNASMessage = name
+		}
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if !valid {
+			return fmt.Errorf("send prepared protected NAS: UE %d changed after confirmed egress", mmeUEID)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -977,30 +1320,11 @@ func findPDNByLinkedEBILocked(ue *uecontext.Context, linkedEBI uint8) *uecontext
 			return pdn
 		}
 	}
-	if ue.DefaultEBI == linkedEBI && ue.APN != "" {
-		if ue.PDNs == nil {
-			ue.PDNs = make(map[string]*uecontext.PDNContext)
-		}
-		pdn := ue.PDNs[ue.APN]
-		if pdn == nil {
-			pdn = &uecontext.PDNContext{
-				APN:          ue.APN,
-				DefaultEBI:   ue.DefaultEBI,
-				LocalS11TEID: ue.LocalS11TEID,
-				SGWAddress:   ue.SGWAddress,
-				SGWC_TEID:    ue.SGWC_TEID,
-				SGWC_IP:      append([]byte(nil), ue.SGWC_IP...),
-				SGWU_TEID:    ue.SGWU_TEID,
-				SGWU_IP:      append([]byte(nil), ue.SGWU_IP...),
-				ENBU_TEID:    ue.ENBU_TEID,
-				ENBU_IP:      append([]byte(nil), ue.ENBU_IP...),
-				UEIPv4:       append([]byte(nil), ue.UEIPv4...),
-				State:        "legacy-default-bearer",
-			}
-			ue.PDNs[ue.APN] = pdn
-		}
-		return pdn
-	}
+	// A legacy scalar bearer view is not an authoritative S11 session owner.
+	// Synthesising and publishing a PDN here would bypass the exact
+	// peer+receiver-TEID registry and permit a late ESM callback to manufacture
+	// a first-match owner. Callers fail closed until attach/recovery has
+	// published a real PDNContext through installS11PDNLocked.
 	return nil
 }
 

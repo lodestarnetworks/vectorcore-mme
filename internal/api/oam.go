@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package api
 
 import (
@@ -85,6 +87,14 @@ func registerOAMHandlers(api huma.API, s *Server) {
 	}, s.getHealth)
 
 	huma.Register(api, huma.Operation{
+		OperationID: "get-runtime-invariants",
+		Method:      http.MethodGet,
+		Path:        apiPrefix + "/oam/runtime-invariants",
+		Summary:     "Get a coherent counts-only runtime ownership snapshot",
+		Tags:        []string{"OAM"},
+	}, s.getRuntimeInvariants)
+
+	huma.Register(api, huma.Operation{
 		OperationID: "get-interfaces",
 		Method:      http.MethodGet,
 		Path:        apiPrefix + "/oam/interfaces",
@@ -113,8 +123,8 @@ func (s *Server) getVersion(_ context.Context, _ *struct{}) (*versionOutput, err
 	out := &versionOutput{}
 	out.Body.AppName = "VectorCore MME"
 	out.Body.AppVersion = appVersion
-	out.Body.OriginHost = s.diameterOriginHost
-	out.Body.OriginRealm = s.diameterOriginRealm
+	out.Body.OriginHost = s.nfCfg.OriginHost
+	out.Body.OriginRealm = s.nfCfg.OriginRealm
 	out.Body.MCC = s.nfCfg.MCC
 	out.Body.MNC = s.nfCfg.MNC
 	out.Body.MMEGI = s.nfCfg.MMEGI

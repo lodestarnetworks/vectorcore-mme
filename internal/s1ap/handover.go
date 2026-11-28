@@ -1,24 +1,83 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/vectorcore/mme/internal/asn1/aper"
 	"github.com/vectorcore/mme/internal/gateway"
-	"github.com/vectorcore/mme/internal/gtpv2"
 	"github.com/vectorcore/mme/internal/metrics"
-	"github.com/vectorcore/mme/internal/models"
 	"github.com/vectorcore/mme/internal/nas/emm"
-	"github.com/vectorcore/mme/internal/nas/security"
 	"github.com/vectorcore/mme/internal/s1ap/ies"
 	"github.com/vectorcore/mme/internal/s1ap/pdu"
 	"github.com/vectorcore/mme/internal/uecontext"
 )
+
+type handoverAssociationRole uint8
+
+const (
+	handoverSourceAssociation handoverAssociationRole = iota + 1
+	handoverTargetAssociation
+)
+
+// beginHandoverCallback pins one exact handover generation and association.
+// The callback operation count keeps logical-S1 replacement fenced even if a
+// completion clears HOState before its final response has been queued.
+func (s *Server) beginHandoverCallback(remoteAddr string, p *pdu.PDU, mmeUEID uint32, role handoverAssociationRole, states ...uecontext.HOState) (*uecontext.Context, uint64, *uecontext.LifetimeLease, func(), bool) {
+	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	if !ok {
+		return nil, 0, nil, nil, false
+	}
+	lifetime, ok := s.ueManager.AcquireLifetime(ue)
+	if !ok {
+		return nil, 0, nil, nil, false
+	}
+	epoch := s.inboundAssociationEpoch(remoteAddr, p)
+	s.s1ReplacementMu.Lock()
+	ue.Lock()
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	stateOK := false
+	for _, state := range states {
+		if ue.HOState == state {
+			stateOK = true
+			break
+		}
+	}
+	associationOK := false
+	switch role {
+	case handoverSourceAssociation:
+		associationOK = ue.HOSrcENBAddr == remoteAddr && ue.HOSrcAssociationEpoch == epoch
+	case handoverTargetAssociation:
+		associationOK = ue.HOTargetENBAddr == remoteAddr && ue.HOTargetAssociationEpoch == epoch
+	}
+	valid := ownerOK && owner == ue && lifetime.Valid() && s.s1Replacements[ue] == nil &&
+		!ue.S1ResetPending && !ue.S1TerminalRemovalPending &&
+		!ue.S1PathSwitchPending && stateOK && associationOK
+	generation := ue.HOGeneration
+	if valid {
+		ue.S1AssociationOperations++
+	}
+	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
+	if !valid {
+		lifetime.Release()
+		return nil, 0, nil, nil, false
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.finishUEAssociationOperationWithLifetime(ue, lifetime)
+		})
+	}
+	return ue, generation, lifetime, release, true
+}
 
 // handleHandoverRequired handles an S1AP Handover Required from the source eNB.
 // This is step 1 of the intra-MME S1 handover (TS 23.401 §5.5.1.2).
@@ -50,28 +109,36 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 		zap.Uint32("mme_ue_id", mmeUEID),
 		zap.Uint32("enb_ue_id", enbUEID),
 	)
+	inboundAssociationEpoch := s.inboundAssociationEpoch(remoteAddr, p)
 
 	metrics.HandoverTotal.WithLabelValues("preparation", "attempt").Inc()
-
-	// Source-ToTarget-TransparentContainer is mandatory with criticality
-	// reject (TS 36.413 §9.1.5.1); a missing one rejects the procedure
-	// (§10.3.5) rather than forwarding an empty container to the target.
-	if len(srcToTgtBytes) == 0 {
-		log.Warn("s1ap: HandoverRequired: missing Source-ToTarget-TransparentContainer")
-		metrics.HandoverTotal.WithLabelValues("preparation", "failure").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
-			ies.EncodeCause(ies.CauseGroupProtocol, ies.CauseProtocolSemanticError))
-		return
-	}
-
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
-	if !ok {
-		log.Warn("s1ap: HandoverRequired: UE not found")
-		metrics.HandoverTotal.WithLabelValues("preparation", "ue_not_found").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+	if !s.s1AccessMobilityAllowed() {
+		log.Warn("s1ap: S1 handover is fail-closed in .21 pending exact S11 ownership")
+		metrics.HandoverTotal.WithLabelValues("preparation", "unsupported").Inc()
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, inboundAssociationEpoch, mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
+
+	if _, exists := s.ueManager.GetByMMEID(mmeUEID); !exists {
+		log.Warn("s1ap: HandoverRequired: UE not found")
+		metrics.HandoverTotal.WithLabelValues("preparation", "ue_not_found").Inc()
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
+			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
+		return
+	}
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, mmeUEID, enbUEID)
+	if !ok {
+		log.Warn("s1ap: HandoverRequired: exact UE binding not found or replacement active")
+		metrics.HandoverTotal.WithLabelValues("preparation", "ue_not_found").Inc()
+		return
+	}
+	defer releaseOperation()
+	lifetime, ok := s.ueManager.AcquireLifetime(ue)
+	if !ok {
+		return
+	}
+	defer lifetime.Release()
 
 	ue.Lock()
 	emmState := ue.EMMState
@@ -97,21 +164,21 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 	if emmState != emm.StateRegistered {
 		log.Warn("s1ap: HandoverRequired: UE not EMM-REGISTERED", zap.Stringer("emm_state", emmState))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
 	if ecmState != emm.ECMConnected {
 		log.Warn("s1ap: HandoverRequired: UE not ECM-CONNECTED")
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
 	if sgwcTEID == 0 || defaultEBI == 0 {
 		log.Warn("s1ap: HandoverRequired: no active bearer")
 		metrics.HandoverTotal.WithLabelValues("preparation", "no_bearer").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
@@ -119,14 +186,14 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 		log.Warn("s1ap: HandoverRequired: remote addr does not match UE source eNB",
 			zap.String("ue_enb_addr", srcENBAddr))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
 	if hoState != uecontext.HOStateNone {
 		log.Warn("s1ap: HandoverRequired: UE already in handover", zap.Uint8("ho_state", uint8(hoState)))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
@@ -136,7 +203,7 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 			zap.Uint64("ue_ambr_down", effectiveAMBR.Downlink),
 			zap.Uint64("ue_ambr_up", effectiveAMBR.Uplink))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
@@ -144,7 +211,7 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 		log.Warn("s1ap: HandoverRequired: missing subscriber APN policy",
 			zap.String("apn", apn))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
@@ -153,7 +220,7 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 			zap.String("apn", apn),
 			zap.Strings("missing_fields", missing))
 		metrics.HandoverTotal.WithLabelValues("preparation", "wrong_state").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
@@ -162,7 +229,7 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 	if err != nil {
 		log.Warn("s1ap: HandoverRequired: TargetID decode failed", zap.Error(err))
 		metrics.HandoverTotal.WithLabelValues("preparation", "no_target_enb").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownTargetID))
 		return
 	}
@@ -172,24 +239,53 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 		log.Warn("s1ap: HandoverRequired: target eNB not found",
 			zap.String("target_global_enb_id", targetGlobalID.Serialise()))
 		metrics.HandoverTotal.WithLabelValues("preparation", "no_target_enb").Inc()
-		s.sendHandoverPrepFailure(remoteAddr, mmeUEID, enbUEID,
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
 			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownTargetID))
 		return
 	}
+	targetENB := s.getENB(targetAddr)
+	if targetENB == nil {
+		log.Warn("s1ap: HandoverRequired: target eNB association disappeared")
+		metrics.HandoverTotal.WithLabelValues("preparation", "no_target_enb").Inc()
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
+			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownTargetID))
+		return
+	}
+	targetAssociationEpoch := targetENB.AssociationEpoch
 
 	log = log.With(zap.String("target_addr", targetAddr))
 	log.Info("s1ap: HandoverRequired: sending Handover Request to target")
 
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	if !ownerOK || owner != ue || !lifetime.Valid() || s.s1Replacements[ue] != nil ||
+		ue.S1ResetPending || ue.S1TerminalRemovalPending ||
+		ue.S1PathSwitchPending || ue.HOState != uecontext.HOStateNone ||
+		ue.ENBGlobalID != srcENBAddr || ue.S1AssociationEpoch != s.inboundAssociationEpoch(remoteAddr, p) ||
+		ue.ENBS1APID != srcENBS1APID || ue.S1BindingGeneration == ^uint64(0) {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		log.Warn("s1ap: HandoverRequired: ownership changed before handover reservation")
+		s.sendHandoverPrepFailureOnAssociation(remoteAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, enbUEID,
+			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
+		return
+	}
+	ue.HOGeneration++
+	hoGeneration := ue.HOGeneration
 	ue.HOState = uecontext.HOStatePreparing
 	ue.HOSrcENBAddr = srcENBAddr
 	ue.HOSrcENBS1APID = srcENBS1APID
+	ue.HOSrcAssociationEpoch = ue.S1AssociationEpoch
+	ue.HOSrcBindingGeneration = ue.S1BindingGeneration
 	ue.HOTargetENBAddr = targetAddr
+	ue.HOTargetAssociationEpoch = targetAssociationEpoch
 	ue.HOSrcToTgtContainer = srcToTgtBytes
 	ue.StartTimer("T_HO_PREP", 2*time.Second, func() {
-		s.handoverPrepTimeout(mmeUEID, enbUEID)
+		s.handoverPrepTimeoutOwned(mmeUEID, enbUEID, hoGeneration)
 	})
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
 
 	b := &BearerInfo{
 		EBI:                     defaultEBI,
@@ -200,7 +296,20 @@ func (s *Server) handleHandoverRequired(remoteAddr string, p *pdu.PDU, ieList []
 		SGWU_TEID:               sgwuTEID,
 		SGWU_IP:                 sgwuIP,
 	}
-	s.sendHandoverRequest(targetAddr, mmeUEID, b, effectiveAMBR.Downlink, effectiveAMBR.Uplink, nh, ncc, causeBytes, srcToTgtBytes, ueNetCap, intAlg, encAlg, accessRestriction, servingTAI)
+	if err := s.sendHandoverRequestOnAssociation(targetAddr, targetAssociationEpoch, mmeUEID, b, effectiveAMBR.Downlink, effectiveAMBR.Uplink, nh, ncc, causeBytes, srcToTgtBytes, ueNetCap, intAlg, encAlg, accessRestriction, servingTAI); err != nil {
+		log.Warn("s1ap: Handover Request exact write failed", zap.Error(err))
+		metrics.HandoverTotal.WithLabelValues("preparation", "sctp_error").Inc()
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		if ue.HOGeneration == hoGeneration && ue.HOState == uecontext.HOStatePreparing {
+			ue.StopTimer("T_HO_PREP")
+			clearHandoverStateLocked(ue)
+		}
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		s.sendHandoverPrepFailureOnAssociation(srcENBAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, srcENBS1APID,
+			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
+	}
 }
 
 // handleHandoverRequestAck handles S1AP Handover Request Acknowledge from the target eNB.
@@ -231,16 +340,18 @@ func (s *Server) handleHandoverRequestAck(remoteAddr string, p *pdu.PDU, ieList 
 		zap.Uint32("tgt_enb_ue_id", tgtENBUEID),
 	)
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, hoGeneration, _, releaseOperation, ok := s.beginHandoverCallback(remoteAddr, p, mmeUEID, handoverTargetAssociation, uecontext.HOStatePreparing)
 	if !ok {
-		log.Warn("s1ap: HandoverRequestAck: UE not found")
+		log.Warn("s1ap: HandoverRequestAck: stale generation or association")
 		return
 	}
+	defer releaseOperation()
 
 	ue.Lock()
 	hoState := ue.HOState
 	tgtAddr := ue.HOTargetENBAddr
 	srcAddr := ue.HOSrcENBAddr
+	srcEpoch := ue.HOSrcAssociationEpoch
 	srcENBUEID := ue.HOSrcENBS1APID
 	ue.Unlock()
 
@@ -254,33 +365,18 @@ func (s *Server) handleHandoverRequestAck(remoteAddr string, p *pdu.PDU, ieList 
 		return
 	}
 
-	failPreparation := func() {
-		metrics.HandoverTotal.WithLabelValues("preparation", "failure").Inc()
-		ue.Lock()
-		ue.StopTimer("T_HO_PREP")
-		ue.HOState = uecontext.HOStateNone
-		ue.HOSrcENBAddr = ""
-		ue.HOSrcENBS1APID = 0
-		ue.HOTargetENBAddr = ""
-		ue.HOSrcToTgtContainer = nil
-		ue.Unlock()
-		s.sendHandoverPrepFailure(srcAddr, mmeUEID, srcENBUEID,
-			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
-	}
-
-	// Target-ToSource-TransparentContainer is mandatory with criticality
-	// reject; a response missing it ends the procedure unsuccessfully
-	// (TS 36.413 §10.3.5) instead of sending the source an empty container.
-	if len(tgtToSrcBytes) == 0 {
-		log.Warn("s1ap: HandoverRequestAck: missing Target-ToSource-TransparentContainer")
-		failPreparation()
-		return
-	}
-
 	ebi, teid, ip, err := decodeERABAdmittedList(admittedListBytes)
 	if err != nil {
 		log.Warn("s1ap: HandoverRequestAck: E-RABAdmittedList decode failed", zap.Error(err))
-		failPreparation()
+		metrics.HandoverTotal.WithLabelValues("preparation", "failure").Inc()
+		ue.Lock()
+		if ue.HOGeneration == hoGeneration && ue.HOState == uecontext.HOStatePreparing {
+			ue.StopTimer("T_HO_PREP")
+			clearHandoverStateLocked(ue)
+		}
+		ue.Unlock()
+		s.sendHandoverPrepFailureOnAssociation(srcAddr, srcEpoch, mmeUEID, srcENBUEID,
+			ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 		return
 	}
 
@@ -288,18 +384,39 @@ func (s *Server) handleHandoverRequestAck(remoteAddr string, p *pdu.PDU, ieList 
 		zap.Uint8("ebi", ebi), zap.Uint32("tgt_teid", teid), zap.Stringer("tgt_ip", ip))
 
 	ue.Lock()
+	if ue.HOGeneration != hoGeneration || ue.HOState != uecontext.HOStatePreparing ||
+		ue.HOTargetENBAddr != remoteAddr || ue.HOTargetAssociationEpoch != s.inboundAssociationEpoch(remoteAddr, p) {
+		ue.Unlock()
+		return
+	}
 	ue.StopTimer("T_HO_PREP")
 	ue.HOTargetENBUEID = tgtENBUEID
 	ue.HOTargetENBU_TEID = teid
 	ue.HOTargetENBU_IP = append(net.IP(nil), ip...)
 	ue.HOState = uecontext.HOStateExecuting
 	ue.StartTimer("T_HO_EXEC", 10*time.Second, func() {
-		s.handoverExecTimeout(mmeUEID, tgtAddr, tgtENBUEID)
+		s.handoverExecTimeoutOwned(mmeUEID, tgtAddr, tgtENBUEID, hoGeneration)
 	})
 	ue.Unlock()
 
+	if err := s.sendHandoverCommandOnAssociation(srcAddr, srcEpoch, mmeUEID, srcENBUEID, tgtToSrcBytes); err != nil {
+		log.Warn("s1ap: Handover Command exact write failed", zap.Error(err))
+		metrics.HandoverTotal.WithLabelValues("preparation", "sctp_error").Inc()
+		s.s1ReplacementMu.Lock()
+		ue.Lock()
+		if ue.HOGeneration == hoGeneration && ue.HOState == uecontext.HOStateExecuting {
+			ue.StopTimer("T_HO_EXEC")
+			clearHandoverStateLocked(ue)
+		}
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		if releaseErr := s.sendUEContextReleaseCommandCauseOnAssociation(tgtAddr, s.inboundAssociationEpoch(remoteAddr, p), mmeUEID, tgtENBUEID,
+			ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified); releaseErr != nil {
+			log.Warn("s1ap: failed to release target after Handover Command write failure", zap.Error(releaseErr))
+		}
+		return
+	}
 	metrics.HandoverTotal.WithLabelValues("preparation", "success").Inc()
-	s.sendHandoverCommand(srcAddr, mmeUEID, srcENBUEID, tgtToSrcBytes)
 }
 
 // handleHandoverRequestFailure handles S1AP Handover Request Failure (target rejected).
@@ -318,11 +435,12 @@ func (s *Server) handleHandoverRequestFailure(remoteAddr string, p *pdu.PDU, ieL
 		zap.Uint32("mme_ue_id", mmeUEID),
 	)
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, hoGeneration, _, releaseOperation, ok := s.beginHandoverCallback(remoteAddr, p, mmeUEID, handoverTargetAssociation, uecontext.HOStatePreparing)
 	if !ok {
-		log.Warn("s1ap: HandoverRequestFailure: UE not found")
+		log.Warn("s1ap: HandoverRequestFailure: stale generation or association")
 		return
 	}
+	defer releaseOperation()
 
 	ue.Lock()
 	hoState := ue.HOState
@@ -344,15 +462,16 @@ func (s *Server) handleHandoverRequestFailure(remoteAddr string, p *pdu.PDU, ieL
 	metrics.HandoverTotal.WithLabelValues("preparation", "failure").Inc()
 
 	ue.Lock()
+	if ue.HOGeneration != hoGeneration || ue.HOState != uecontext.HOStatePreparing {
+		ue.Unlock()
+		return
+	}
 	ue.StopTimer("T_HO_PREP")
-	ue.HOState = uecontext.HOStateNone
-	ue.HOSrcENBAddr = ""
-	ue.HOSrcENBS1APID = 0
-	ue.HOTargetENBAddr = ""
-	ue.HOSrcToTgtContainer = nil
+	srcEpoch := ue.HOSrcAssociationEpoch
+	clearHandoverStateLocked(ue)
 	ue.Unlock()
 
-	s.sendHandoverPrepFailure(srcAddr, mmeUEID, srcENBUEID,
+	s.sendHandoverPrepFailureOnAssociation(srcAddr, srcEpoch, mmeUEID, srcENBUEID,
 		ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkHOCancelled))
 }
 
@@ -385,11 +504,12 @@ func (s *Server) handleHandoverCancel(remoteAddr string, p *pdu.PDU, ieList []pd
 		zap.Uint32("enb_ue_id", enbUEID),
 	)
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, hoGeneration, _, releaseOperation, ok := s.beginHandoverCallback(remoteAddr, p, mmeUEID, handoverSourceAssociation, uecontext.HOStatePreparing, uecontext.HOStateExecuting)
 	if !ok {
-		log.Warn("s1ap: HandoverCancel: UE not found")
+		log.Warn("s1ap: HandoverCancel: stale generation or association")
 		return
 	}
+	defer releaseOperation()
 
 	ue.Lock()
 	hoState := ue.HOState
@@ -411,34 +531,43 @@ func (s *Server) handleHandoverCancel(remoteAddr string, p *pdu.PDU, ieList []pd
 	metrics.HandoverTotal.WithLabelValues("preparation", "cancelled").Inc()
 
 	ue.Lock()
+	if ue.HOGeneration != hoGeneration || (ue.HOState != uecontext.HOStatePreparing && ue.HOState != uecontext.HOStateExecuting) {
+		ue.Unlock()
+		return
+	}
 	ue.StopTimer("T_HO_PREP")
 	ue.StopTimer("T_HO_EXEC")
-	ue.HOState = uecontext.HOStateNone
-	ue.HOSrcENBAddr = ""
-	ue.HOSrcENBS1APID = 0
-	ue.HOTargetENBAddr = ""
-	ue.HOTargetENBUEID = 0
-	ue.HOTargetENBU_TEID = 0
-	ue.HOTargetENBU_IP = nil
-	ue.HOSrcToTgtContainer = nil
+	tgtEpoch := ue.HOTargetAssociationEpoch
+	srcEpoch := ue.HOSrcAssociationEpoch
+	clearHandoverStateLocked(ue)
 	ue.Unlock()
 
 	if tgtAddr != "" {
-		s.sendUEContextReleaseCommandCause(tgtAddr, mmeUEID, tgtENBUEID,
-			ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkHOCancelled)
+		if err := s.sendUEContextReleaseCommandCauseOnAssociation(tgtAddr, tgtEpoch, mmeUEID, tgtENBUEID,
+			ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkHOCancelled); err != nil {
+			log.Warn("s1ap: HandoverCancel target release failed", zap.Error(err))
+		}
 	}
 
-	s.sendHandoverCancelAcknowledge(remoteAddr, mmeUEID, enbUEID)
+	s.sendHandoverCancelAcknowledgeOnAssociation(remoteAddr, srcEpoch, mmeUEID, enbUEID)
 }
 
 // sendHandoverCancelAcknowledge sends S1AP Handover Cancel Acknowledge to the source eNB.
 func (s *Server) sendHandoverCancelAcknowledge(enbAddr string, mmeUEID, enbUEID uint32) {
+	s.sendHandoverCancelAcknowledgeOnAssociation(enbAddr, 0, mmeUEID, enbUEID)
+}
+
+func (s *Server) sendHandoverCancelAcknowledgeOnAssociation(enbAddr string, epoch uint64, mmeUEID, enbUEID uint32) {
 	ieList := []pdu.ProtocolIE{
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeENBUEApID(enbUEID)},
 	}
 	msg := pdu.BuildSuccessfulOutcome(pdu.ProcHandoverCancel, aper.CriticalityIgnore, ieList)
-	s.sendToAddr(enbAddr, msg)
+	if err := s.sendToAssociationConfirmed(enbAddr, epoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		s.log.Warn("s1ap: Handover Cancel Acknowledge write failed",
+			zap.String("remote", enbAddr), zap.Uint64("association_epoch", epoch), zap.Error(err))
+		return
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("HandoverCancelAcknowledge", "outbound", "sent").Inc()
 }
 
@@ -468,17 +597,23 @@ func (s *Server) handleENBStatusTransfer(remoteAddr string, p *pdu.PDU, ieList [
 		zap.Uint32("mme_ue_id", mmeUEID),
 	)
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, hoGeneration, _, releaseOperation, ok := s.beginHandoverCallback(remoteAddr, p, mmeUEID, handoverSourceAssociation, uecontext.HOStateExecuting)
 	if !ok {
-		log.Warn("s1ap: ENBStatusTransfer: UE not found")
+		log.Warn("s1ap: ENBStatusTransfer: stale generation or association")
 		return
 	}
+	defer releaseOperation()
 
 	ue.Lock()
 	srcAddr := ue.HOSrcENBAddr
 	tgtAddr := ue.HOTargetENBAddr
 	tgtENBUEID := ue.HOTargetENBUEID
+	tgtEpoch := ue.HOTargetAssociationEpoch
+	currentGeneration := ue.HOGeneration
 	ue.Unlock()
+	if currentGeneration != hoGeneration {
+		return
+	}
 
 	if remoteAddr != srcAddr {
 		log.Warn("s1ap: ENBStatusTransfer: unexpected sender", zap.String("ue_src_enb_addr", srcAddr))
@@ -490,20 +625,28 @@ func (s *Server) handleENBStatusTransfer(remoteAddr string, p *pdu.PDU, ieList [
 	}
 
 	log.Info("s1ap: ENBStatusTransfer: relaying to target as MMEStatusTransfer")
-	s.sendMMEStatusTransfer(tgtAddr, mmeUEID, tgtENBUEID, container)
+	s.sendMMEStatusTransferOnAssociation(tgtAddr, tgtEpoch, mmeUEID, tgtENBUEID, container)
 }
 
 // sendMMEStatusTransfer sends S1AP MME Status Transfer to the target eNB,
 // relaying the PDCP/HFN transparent container received from the source eNB
 // unmodified.
 func (s *Server) sendMMEStatusTransfer(enbAddr string, mmeUEID, enbUEID uint32, container []byte) {
+	s.sendMMEStatusTransferOnAssociation(enbAddr, 0, mmeUEID, enbUEID, container)
+}
+
+func (s *Server) sendMMEStatusTransferOnAssociation(enbAddr string, epoch uint64, mmeUEID, enbUEID uint32, container []byte) {
 	ieList := []pdu.ProtocolIE{
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(enbUEID)},
 		{ID: pdu.IEENBStatusTransferTransparentContainer, Criticality: aper.CriticalityReject, Value: container},
 	}
 	msg := pdu.BuildInitiatingMessage(pdu.ProcMMEStatusTransfer, aper.CriticalityReject, ieList)
-	s.sendToAddr(enbAddr, msg)
+	if err := s.sendToAssociationConfirmed(enbAddr, epoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		s.log.Warn("s1ap: MME Status Transfer write failed",
+			zap.String("remote", enbAddr), zap.Uint64("association_epoch", epoch), zap.Error(err))
+		return
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("MMEStatusTransfer", "outbound", "sent").Inc()
 }
 
@@ -530,10 +673,18 @@ func (s *Server) handleHandoverNotify(remoteAddr string, p *pdu.PDU, ieList []pd
 	)
 
 	metrics.HandoverTotal.WithLabelValues("execution", "attempt").Inc()
+	if !s.s1AccessMobilityAllowed() {
+		// `.21` never creates a handover owner, so a Notify cannot be safely
+		// associated with a current logical S1 connection. Consume it without a
+		// release: numeric UE IDs may already have been reused by the peer.
+		log.Warn("s1ap: orphan Handover Notify consumed because S1 handover is fail-closed in .21")
+		metrics.HandoverTotal.WithLabelValues("execution", "unsupported").Inc()
+		return
+	}
 
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, hoGeneration, _, releaseOperation, ok := s.beginHandoverCallback(remoteAddr, p, mmeUEID, handoverTargetAssociation, uecontext.HOStateExecuting)
 	if !ok {
-		log.Warn("s1ap: HandoverNotify: UE not found")
+		log.Warn("s1ap: HandoverNotify: stale generation or association")
 		metrics.HandoverTotal.WithLabelValues("execution", "ue_not_found").Inc()
 		return
 	}
@@ -541,21 +692,19 @@ func (s *Server) handleHandoverNotify(remoteAddr string, p *pdu.PDU, ieList []pd
 	ue.Lock()
 	hoState := ue.HOState
 	tgtAddr := ue.HOTargetENBAddr
-	srcAddr := ue.HOSrcENBAddr
-	srcENBUEID := ue.HOSrcENBS1APID
-	sgwcTEID := ue.SGWC_TEID
-	sgwAddr := ue.SGWAddress
-	defaultEBI := ue.DefaultEBI
 	newTEID := ue.HOTargetENBU_TEID
 	newIP := append(net.IP(nil), ue.HOTargetENBU_IP...)
+	currentGeneration := ue.HOGeneration
 	ue.Unlock()
 
-	if hoState != uecontext.HOStateExecuting {
+	if hoState != uecontext.HOStateExecuting || currentGeneration != hoGeneration {
 		log.Warn("s1ap: HandoverNotify: UE not in HOStateExecuting", zap.Uint8("ho_state", uint8(hoState)))
+		releaseOperation()
 		return
 	}
 	if remoteAddr != tgtAddr {
 		log.Warn("s1ap: HandoverNotify: unexpected sender", zap.String("expected", tgtAddr))
+		releaseOperation()
 		return
 	}
 
@@ -565,115 +714,139 @@ func (s *Server) handleHandoverNotify(remoteAddr string, p *pdu.PDU, ieList []pd
 
 	log.Info("s1ap: HandoverNotify: sending Modify Bearer Request",
 		zap.Uint32("new_teid", newTEID), zap.Stringer("new_ip", newIP))
+	owner, mbr, ownerErr := s.publishHandoverMBR(ue, remoteAddr, tgtENBUEID)
+	if ownerErr != nil {
+		log.Warn("s1ap: HandoverNotify: access owner rejected", zap.Error(ownerErr))
+		metrics.HandoverTotal.WithLabelValues("execution", "s11_error").Inc()
+		s.handoverExecTimeout(mmeUEID, tgtAddr, tgtENBUEID)
+		return
+	}
 
 	go func() {
-		mbr := &gtpv2.ModifyBearerRequest{
-			SGWAddress: sgwAddr,
-			SGWC_TEID:  sgwcTEID,
-			EBI:        defaultEBI,
-			ENBU_TEID:  newTEID,
-			ENBU_IP:    newIP,
-			RATType:    gtpv2.RATTypeEUTRAN,
-		}
 		if err := s.s11.SendMBR(mmeUEID, mbr); err != nil {
-			log.Warn("s1ap: HandoverNotify: MBR failed — UE is on target eNB regardless", zap.Error(err))
-			metrics.HandoverTotal.WithLabelValues("execution", "s11_error").Inc()
+			log.Warn("s1ap: HandoverNotify: MBR failed", zap.Error(err))
+			s.HandleMBRResult(mmeUEID, owner.CorrelationID, nil, err)
 		}
-
-		// UE IS on target eNB regardless of MBR outcome — commit the switch.
-		ue.Lock()
-		ue.ENBS1APID = tgtENBUEID
-		ue.ENBGlobalID = tgtAddr
-		ue.ENBU_TEID = newTEID
-		ue.ENBU_IP = append(net.IP(nil), newIP...)
-		ue.HOState = uecontext.HOStateNone
-		ue.HOSrcENBAddr = ""
-		ue.HOSrcENBS1APID = 0
-		ue.HOTargetENBAddr = ""
-		ue.HOTargetENBUEID = 0
-		ue.HOTargetENBU_TEID = 0
-		ue.HOTargetENBU_IP = nil
-		ue.HOSrcToTgtContainer = nil
-		ue.SetECMState(emm.ECMConnected)
-
-		// Advance NH/NCC for the next handover (TS 33.401 §7.2.8).
-		if len(ue.NH) == 32 {
-			if nextNH, nhErr := security.DeriveNH(ue.KASME, ue.NH); nhErr == nil {
-				ue.NH = nextNH
-				ue.NCC = (ue.NCC + 1) % 8
-			}
-		}
-
-		ue.Unlock()
-
-		metrics.HandoverTotal.WithLabelValues("execution", "success").Inc()
-		log.Info("s1ap: HandoverNotify: success, releasing source eNB",
-			zap.String("src_addr", srcAddr))
-
-		// Release source eNB UE context.
-		s.sendUEContextReleaseCommandCause(srcAddr, mmeUEID, srcENBUEID,
-			ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkSuccessfulHandover)
-
-		s.persistUERecoverySnapshot(ue, models.RecoveryStateActiveSnapshot, "ESTABLISHED")
 	}()
 }
 
 // handoverPrepTimeout fires when T_HO_PREP expires. Sends Prep Failure to source and clears HO state.
 func (s *Server) handoverPrepTimeout(mmeUEID, srcENBUEID uint32) {
+	s.handoverPrepTimeoutOwned(mmeUEID, srcENBUEID, 0)
+}
+
+func (s *Server) handoverPrepTimeoutOwned(mmeUEID, srcENBUEID uint32, generation uint64) {
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		return
 	}
+	lifetime, ok := s.ueManager.AcquireLifetime(ue)
+	if !ok {
+		return
+	}
+	if s.afterHandoverTimeoutLifetimeAcquire != nil {
+		s.afterHandoverTimeoutLifetimeAcquire(ue, generation)
+	}
 
+	// Timer.Stop may lose to a callback which has already started. Claim the
+	// exact handover generation under the same replacementMu -> UE order used
+	// by collision reservation, and keep an operation token until the exact
+	// association response has been submitted.
+	s.s1ReplacementMu.Lock()
 	ue.Lock()
-	if ue.HOState != uecontext.HOStatePreparing {
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	valid := ownerOK && owner == ue && lifetime.Valid() && s.s1Replacements[ue] == nil &&
+		!ue.S1ResetPending && !ue.S1TerminalRemovalPending &&
+		ue.HOState == uecontext.HOStatePreparing && (generation == 0 || ue.HOGeneration == generation) &&
+		ue.HOSrcENBS1APID == srcENBUEID
+	if !valid {
 		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		lifetime.Release()
 		return
 	}
 	srcAddr := ue.HOSrcENBAddr
-	ue.HOState = uecontext.HOStateNone
-	ue.HOSrcENBAddr = ""
-	ue.HOSrcENBS1APID = 0
-	ue.HOTargetENBAddr = ""
-	ue.HOSrcToTgtContainer = nil
+	srcEpoch := ue.HOSrcAssociationEpoch
+	clearHandoverStateLocked(ue)
+	ue.S1AssociationOperations++
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
+	defer s.finishUEAssociationOperationWithLifetime(ue, lifetime)
+	if !lifetime.Valid() {
+		return
+	}
 
 	s.log.Warn("s1ap: T_HO_PREP expired, sending Prep Failure",
 		zap.Uint32("mme_ue_id", mmeUEID))
 	metrics.HandoverTotal.WithLabelValues("preparation", "timeout").Inc()
 
-	s.sendHandoverPrepFailure(srcAddr, mmeUEID, srcENBUEID,
+	s.sendHandoverPrepFailureOnAssociation(srcAddr, srcEpoch, mmeUEID, srcENBUEID,
 		ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
 }
 
 // handoverExecTimeout fires when T_HO_EXEC expires. Releases the target eNB UE context.
 func (s *Server) handoverExecTimeout(mmeUEID uint32, tgtAddr string, tgtENBUEID uint32) {
+	s.handoverExecTimeoutOwned(mmeUEID, tgtAddr, tgtENBUEID, 0)
+}
+
+func (s *Server) handoverExecTimeoutOwned(mmeUEID uint32, tgtAddr string, tgtENBUEID uint32, generation uint64) {
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
 	if !ok {
 		return
 	}
-
-	ue.Lock()
-	if ue.HOState != uecontext.HOStateExecuting {
-		ue.Unlock()
+	lifetime, ok := s.ueManager.AcquireLifetime(ue)
+	if !ok {
 		return
 	}
-	ue.HOState = uecontext.HOStateNone
-	ue.HOSrcENBAddr = ""
-	ue.HOSrcENBS1APID = 0
-	ue.HOTargetENBAddr = ""
-	ue.HOTargetENBUEID = 0
-	ue.HOTargetENBU_TEID = 0
-	ue.HOTargetENBU_IP = nil
-	ue.HOSrcToTgtContainer = nil
+	if s.afterHandoverTimeoutLifetimeAcquire != nil {
+		s.afterHandoverTimeoutLifetimeAcquire(ue, generation)
+	}
+
+	s.s1ReplacementMu.Lock()
+	ue.Lock()
+	owner, ownerOK := s.ueManager.GetByMMEID(mmeUEID)
+	valid := ownerOK && owner == ue && lifetime.Valid() && s.s1Replacements[ue] == nil &&
+		!ue.S1ResetPending && !ue.S1TerminalRemovalPending &&
+		ue.HOState == uecontext.HOStateExecuting && (generation == 0 || ue.HOGeneration == generation) &&
+		ue.HOTargetENBAddr == tgtAddr && ue.HOTargetENBUEID == tgtENBUEID
+	if !valid {
+		ue.Unlock()
+		s.s1ReplacementMu.Unlock()
+		lifetime.Release()
+		return
+	}
+	tgtEpoch := ue.HOTargetAssociationEpoch
+	clearHandoverStateLocked(ue)
+	ue.S1AssociationOperations++
 	ue.Unlock()
+	s.s1ReplacementMu.Unlock()
+	defer s.finishUEAssociationOperationWithLifetime(ue, lifetime)
+	if !lifetime.Valid() {
+		return
+	}
 
 	s.log.Warn("s1ap: T_HO_EXEC expired, releasing target eNB UE context",
 		zap.Uint32("mme_ue_id", mmeUEID))
 	metrics.HandoverTotal.WithLabelValues("execution", "timeout").Inc()
 
-	s.sendUEContextReleaseCommandCause(tgtAddr, mmeUEID, tgtENBUEID,
-		ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified)
+	if err := s.sendUEContextReleaseCommandCauseOnAssociation(tgtAddr, tgtEpoch, mmeUEID, tgtENBUEID,
+		ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified); err != nil {
+		s.log.Warn("s1ap: timed-out handover target release failed", zap.Error(err))
+	}
+}
+
+func clearHandoverStateLocked(ue *uecontext.Context) {
+	ue.HOState = uecontext.HOStateNone
+	ue.HOSrcENBAddr = ""
+	ue.HOSrcENBS1APID = 0
+	ue.HOSrcAssociationEpoch = 0
+	ue.HOSrcBindingGeneration = 0
+	ue.HOTargetENBAddr = ""
+	ue.HOTargetAssociationEpoch = 0
+	ue.HOTargetENBUEID = 0
+	ue.HOTargetENBU_TEID = 0
+	ue.HOTargetENBU_IP = nil
+	ue.HOSrcToTgtContainer = nil
 }
 
 // decodeTargetID decodes the TargetID IE value to a GlobalENBID.
@@ -877,7 +1050,26 @@ func (s *Server) sendHandoverRequest(
 	intAlg, encAlg uint8,
 	accessRestriction gateway.AccessRestrictionData,
 	servingTAI *emm.TAI,
-) {
+) error {
+	return s.sendHandoverRequestOnAssociation(targetAddr, 0, mmeUEID, b, ueAMBRDown, ueAMBRUp, nh, ncc, causeBytes, srcToTgt, ueNetCap, intAlg, encAlg, accessRestriction, servingTAI)
+}
+
+func (s *Server) sendHandoverRequestOnAssociation(
+	targetAddr string,
+	targetEpoch uint64,
+	mmeUEID uint32,
+	b *BearerInfo,
+	ueAMBRDown uint64,
+	ueAMBRUp uint64,
+	nh []byte,
+	ncc uint8,
+	causeBytes []byte,
+	srcToTgt []byte,
+	ueNetCap []byte,
+	intAlg, encAlg uint8,
+	accessRestriction gateway.AccessRestrictionData,
+	servingTAI *emm.TAI,
+) error {
 	if causeBytes == nil {
 		causeBytes = ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified)
 	}
@@ -885,7 +1077,7 @@ func (s *Server) sendHandoverRequest(
 	erabListValue, err := encodeHOERABList(b)
 	if err != nil {
 		s.log.Error("s1ap: failed to encode handover E-RAB list", zap.Error(err), zap.Uint32("mme_ue_id", mmeUEID))
-		return
+		return err
 	}
 	secCtxValue := encodeSecurityContextIE(nh, ncc)
 
@@ -917,12 +1109,19 @@ func (s *Server) sendHandoverRequest(
 		})
 	}
 	msg := pdu.BuildInitiatingMessage(pdu.ProcHandoverResourceAllocation, aper.CriticalityReject, ieList)
-	s.sendToAddr(targetAddr, msg)
+	if err := s.sendToAssociationConfirmed(targetAddr, targetEpoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		return err
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("HandoverRequest", "outbound", "sent").Inc()
+	return nil
 }
 
 // sendHandoverCommand sends S1AP Handover Command to the source eNB.
-func (s *Server) sendHandoverCommand(srcAddr string, mmeUEID, srcENBUEID uint32, tgtToSrc []byte) {
+func (s *Server) sendHandoverCommand(srcAddr string, mmeUEID, srcENBUEID uint32, tgtToSrc []byte) error {
+	return s.sendHandoverCommandOnAssociation(srcAddr, 0, mmeUEID, srcENBUEID, tgtToSrc)
+}
+
+func (s *Server) sendHandoverCommandOnAssociation(srcAddr string, epoch uint64, mmeUEID, srcENBUEID uint32, tgtToSrc []byte) error {
 	ieList := []pdu.ProtocolIE{
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(srcENBUEID)},
@@ -930,18 +1129,29 @@ func (s *Server) sendHandoverCommand(srcAddr string, mmeUEID, srcENBUEID uint32,
 		{ID: pdu.IETargetToSourceTransparentContainer, Criticality: aper.CriticalityReject, Value: tgtToSrc},
 	}
 	msg := pdu.BuildSuccessfulOutcome(pdu.ProcHandoverPreparation, aper.CriticalityReject, ieList)
-	s.sendToAddr(srcAddr, msg)
+	if err := s.sendToAssociationConfirmed(srcAddr, epoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		return err
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("HandoverCommand", "outbound", "sent").Inc()
+	return nil
 }
 
 // sendHandoverPrepFailure sends S1AP Handover Preparation Failure to the source eNB.
 func (s *Server) sendHandoverPrepFailure(srcAddr string, mmeUEID, srcENBUEID uint32, causeBytes []byte) {
+	s.sendHandoverPrepFailureOnAssociation(srcAddr, 0, mmeUEID, srcENBUEID, causeBytes)
+}
+
+func (s *Server) sendHandoverPrepFailureOnAssociation(srcAddr string, epoch uint64, mmeUEID, srcENBUEID uint32, causeBytes []byte) {
 	ieList := []pdu.ProtocolIE{
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityIgnore, Value: ies.EncodeENBUEApID(srcENBUEID)},
 		{ID: pdu.IECause, Criticality: aper.CriticalityIgnore, Value: causeBytes},
 	}
 	msg := pdu.BuildUnsuccessfulOutcome(pdu.ProcHandoverPreparation, aper.CriticalityReject, ieList)
-	s.sendToAddr(srcAddr, msg)
+	if err := s.sendToAssociationConfirmed(srcAddr, epoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
+		s.log.Warn("s1ap: Handover Preparation Failure write failed",
+			zap.String("remote", srcAddr), zap.Uint64("association_epoch", epoch), zap.Error(err))
+		return
+	}
 	metrics.S1APMessagesTotal.WithLabelValues("HandoverPrepFailure", "outbound", "sent").Inc()
 }

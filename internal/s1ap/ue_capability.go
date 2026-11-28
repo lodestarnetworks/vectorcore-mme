@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -65,7 +67,10 @@ func (s *Server) handleUECapabilityInfoIndication(remoteAddr string, p *pdu.PDU,
 		}
 	}
 
-	ue, ok := s.findUEForUEAssociatedMessage(remoteAddr, p, mmeUEID, enbUEID)
+	ue, releaseOperation, ok := s.beginUEAssociatedOperation(remoteAddr, p, mmeUEID, enbUEID)
+	if ok {
+		defer releaseOperation()
+	}
 	if ok && len(radioCapability) > 0 {
 		ue.Lock()
 		ue.UERadioCapability = append(ue.UERadioCapability[:0], radioCapability...)
@@ -125,14 +130,26 @@ func (s *Server) enforceLTEMAccessRestriction(ue *uecontext.Context) {
 	s.log.Info("s1ap: UE now LTE-M-access restricted by HSS, triggering detach",
 		zap.String("imsi", imsi),
 		zap.Uint32("mme_ue_id", mmeUEID))
-	s.HandleNetworkDetach(ue)
-	s.ueManager.Remove(ue)
+	// This path runs inside a UE-associated operation lifetime. Transfer both
+	// network cleanup and Manager removal to that operation's release path;
+	// synchronously removing here would wait on our own lease, while cleaning
+	// S11 first would race another admitted callback.
+	s.requestNetworkDetach(ue)
 }
 
 func (s *Server) findUEByS1APIDs(remoteAddr string, mmeUEID, enbUEID uint32) (*uecontext.Context, bool) {
+	return s.findUEByS1APIDsOnAssociation(remoteAddr, s.currentAssociationEpoch(remoteAddr), mmeUEID, enbUEID)
+}
+
+func (s *Server) findUEByS1APIDsOnAssociation(remoteAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32) (*uecontext.Context, bool) {
 	if mmeUEID != 0 {
 		if ue, ok := s.ueManager.GetByMMEID(mmeUEID); ok {
-			return ue, true
+			ue.Lock()
+			match := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID
+			ue.Unlock()
+			if match {
+				return ue, true
+			}
 		}
 	}
 	if enbUEID == 0 {
@@ -140,7 +157,7 @@ func (s *Server) findUEByS1APIDs(remoteAddr string, mmeUEID, enbUEID uint32) (*u
 	}
 	for _, ue := range s.ueManager.List() {
 		ue.Lock()
-		match := ue.ENBGlobalID == remoteAddr && ue.ENBS1APID == enbUEID
+		match := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID
 		ue.Unlock()
 		if match {
 			return ue, true

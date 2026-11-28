@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package emm
 
 import "fmt"
@@ -11,6 +13,7 @@ const GenericMessageContainerTypeLPP uint8 = 0x01
 // Downlink/Uplink Generic NAS Transport messages.
 const GenericMessageContainerTypeLCS uint8 = 0x02
 const maxGenericMessageContainer = 65535
+const slsCorrelationIDLength = 4
 
 // additionalInformationIEI is TS 24.301 §9.9.2.0's "Additional information"
 // IEI. Per TS 24.171 §5.3.2.1.1, the MME must include the SLs Correlation ID
@@ -21,19 +24,14 @@ const maxGenericMessageContainer = 65535
 // type, so routing must stay nil for that path.
 const additionalInformationIEI uint8 = 0x65
 
-// maxAdditionalInformation is the IE's 1-octet length field's range (TS
-// 24.301 Type 4 IE); the routing value this package actually sends is always
-// a 4-byte SLs Correlation ID, well within bounds.
-const maxAdditionalInformation = 255
-
 func validGenericMessageContainerType(t uint8) bool {
 	return t == GenericMessageContainerTypeLPP || t == GenericMessageContainerTypeLCS
 }
 
 // EncodeDownlinkGenericNASTransport builds a DOWNLINK GENERIC NAS TRANSPORT
-// message. routing is optional (nil/empty omits the Additional Information
-// IE entirely, as required for GenericMessageContainerTypeLCS); when
-// present, it is carried verbatim as that IE's value.
+// message. For LPP, routing must be the 4-octet SLs Correlation-ID defined by
+// TS 29.171; TS 24.171 requires it in the Additional Information IE. For the
+// LCS-notification container, routing must be empty and the IE is omitted.
 func EncodeDownlinkGenericNASTransport(containerType uint8, routing []byte, payload []byte) ([]byte, error) {
 	if !validGenericMessageContainerType(containerType) {
 		return nil, fmt.Errorf("emm: unsupported generic container type %d", containerType)
@@ -41,8 +39,11 @@ func EncodeDownlinkGenericNASTransport(containerType uint8, routing []byte, payl
 	if len(payload) == 0 || len(payload) > maxGenericMessageContainer {
 		return nil, fmt.Errorf("emm: invalid generic container length %d", len(payload))
 	}
-	if len(routing) > maxAdditionalInformation {
-		return nil, fmt.Errorf("emm: invalid additional information length %d", len(routing))
+	if containerType == GenericMessageContainerTypeLPP && len(routing) != slsCorrelationIDLength {
+		return nil, fmt.Errorf("emm: invalid LPP routing identifier length %d", len(routing))
+	}
+	if containerType == GenericMessageContainerTypeLCS && len(routing) != 0 {
+		return nil, fmt.Errorf("emm: LCS notification must omit routing identifier")
 	}
 	b := []byte{PDEPSMobilityMgmt, MsgDownlinkGenericNASTransport, containerType, byte(len(payload) >> 8), byte(len(payload))}
 	b = append(b, payload...)

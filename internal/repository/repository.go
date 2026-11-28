@@ -1,13 +1,21 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/vectorcore/mme/internal/models"
 )
 
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errString("not found")
+
+// ErrUncoveredS11RecoveryEvidence means recovery evidence appeared after the
+// offline drain proof (or an unknown-result marker was malformed). Nothing is
+// retired in this case.
+var ErrUncoveredS11RecoveryEvidence = errString("uncovered S11 recovery evidence remains")
 
 type errString string
 
@@ -48,4 +56,20 @@ type Repository interface {
 	UpsertENBRegistration(ctx context.Context, enb *models.ENBRegistration) error
 	DeleteENBRegistration(ctx context.Context, globalENBID string) error
 	ListENBRegistrations(ctx context.Context) ([]models.ENBRegistration, error)
+}
+
+// S11DrainReconciliation reports the atomic recovery-state retirement made
+// authoritative by a validated stable-empty SGW inventory proof.
+type S11DrainReconciliation struct {
+	SessionRowsRetired int64
+	UERowsTerminalized int64
+}
+
+// S11DrainReconciler atomically retires every recovery session row covered by
+// a global offline S11 drain proof and terminalizes its pre-proof UE rows. It
+// must fail without mutating anything if any UE/session evidence is newer than
+// the proof or an unresolved-CSR marker is malformed. This prevents old TEIDs
+// (including rows for historical peers) from ever being replayed after reuse.
+type S11DrainReconciler interface {
+	ReconcileS11DrainProof(ctx context.Context, cutoff time.Time) (S11DrainReconciliation, error)
 }

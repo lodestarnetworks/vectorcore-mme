@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -10,6 +12,7 @@ import (
 	"github.com/vectorcore/mme/internal/metrics"
 	"github.com/vectorcore/mme/internal/s1ap/ies"
 	"github.com/vectorcore/mme/internal/s1ap/pdu"
+	"github.com/vectorcore/mme/internal/uecontext"
 )
 
 // SendUEContextModificationForCSFB signals mobile originating CS Fallback to
@@ -25,12 +28,16 @@ import (
 // log - there is nothing further for the MME to do once the eNB
 // acknowledges the redirection.
 func (s *Server) SendUEContextModificationForCSFB(mmeUEID uint32) error {
-	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
+	ue, _, release, ok := s.beginAsyncUEOperation(mmeUEID, "ue-context-modification-csfb", func(candidate *uecontext.Context) bool {
+		return hasActiveS1BindingLocked(candidate)
+	})
 	if !ok {
-		return fmt.Errorf("s1ap: UE %d not found", mmeUEID)
+		return fmt.Errorf("s1ap: UE %d has no live S1 operation owner", mmeUEID)
 	}
+	defer release()
 	ue.Lock()
 	enbAddr := ue.ENBGlobalID
+	associationEpoch := ue.S1AssociationEpoch
 	enbUEID := ue.ENBS1APID
 	ue.Unlock()
 	if enbAddr == "" {
@@ -43,7 +50,7 @@ func (s *Server) SendUEContextModificationForCSFB(mmeUEID uint32) error {
 		{ID: pdu.IECSFallbackIndicator, Criticality: aper.CriticalityReject, Value: ies.EncodeCSFallbackIndicator()},
 	}
 	msg := pdu.BuildInitiatingMessage(pdu.ProcUEContextModification, aper.CriticalityReject, ieList)
-	if err := s.sendToAddr(enbAddr, msg); err != nil {
+	if err := s.sendToAssociationConfirmed(enbAddr, associationEpoch, msg, s1ReplacementSCTPWriteTimeout); err != nil {
 		return fmt.Errorf("s1ap: UE Context Modification (CSFB) send: %w", err)
 	}
 	s.log.Info("s1ap: UE Context Modification Request sent (MO CSFB)",

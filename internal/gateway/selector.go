@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package gateway
 
 import (
@@ -22,11 +24,14 @@ const (
 	NodeSGW = "sgw"
 	NodePGW = "pgw"
 
-	SourceS6A        = "s6a"
-	SourceDNSLive    = "dns_live"
-	SourceDNSCache   = "dns_cache"
-	SourceStaticYAML = "static_yaml"
-	SourceFailure    = "failure"
+	SourceS6A            = "s6a"
+	SourceDNSLive        = "dns_live"
+	SourceDNSCache       = "dns_cache"
+	SourceStaticYAML     = "static_yaml"
+	SourceSiteYAML       = "site_yaml"
+	SourceSubscriberYAML = "subscriber_yaml"
+	SourceLocalBreakout  = "site_local_breakout"
+	SourceFailure        = "failure"
 
 	ServiceSGWS11  = "x-3gpp-sgw:x-s11"
 	ServicePGWS5GT = "x-3gpp-pgw:x-s5-gtp"
@@ -52,6 +57,8 @@ type APNConfiguration struct {
 	APNAMBRDown             uint32
 	APNAMBRUp               uint32
 	APNOIReplacement        string
+	// True only for exactly one correctly typed, authorized S6a AVP 1432.
+	VPLMNAddressAllowed bool
 }
 
 type LogicalInterface string
@@ -64,13 +71,18 @@ const (
 // PGWRequest makes the S5/S8 decision explicit. HPLMN is used only for S8
 // discovery; serving PLMN/TAI remain available for callers' SGW selection.
 type PGWRequest struct {
-	APN              string
-	HPLMN            plmn.PLMN
-	ServingPLMN      plmn.PLMN
-	ServingTAC       uint16
+	APN         string
+	HPLMN       plmn.PLMN
+	ServingPLMN plmn.PLMN
+	ServingTAC  uint16
+	GlobalENBID string
+	// SGWAddress is the selected or already-established S11 peer. Site PGW
+	// policy must not move an established UE onto another site's anchor.
+	SGWAddress       string
 	Interface        LogicalInterface
 	APNOIReplacement string
 	APNConfig        *APNConfiguration
+	Handover         bool
 }
 
 type SubscriberProfile struct {
@@ -202,6 +214,35 @@ func (s *Selector) SelectSGW(ctx context.Context, tac uint16) (*Selection, error
 
 // SelectSGWFor roots TAC discovery in the visited serving PLMN when supplied.
 func (s *Selector) SelectSGWFor(ctx context.Context, tac uint16, serving plmn.PLMN) (*Selection, error) {
+	return s.SelectSGWForSite(ctx, SGWRequest{ServingTAC: tac, ServingPLMN: serving})
+}
+
+// SelectSGWForSite applies an exact admitted eNB/TAI policy before the existing
+// visited-PLMN DNS/static defaults. Callers without eNB identity keep defaults.
+func (s *Selector) SelectSGWForSite(ctx context.Context, req SGWRequest) (*Selection, error) {
+	for i, rule := range s.cfg.GatewaySelection.SubscriberSGWs {
+		if req.InitialAttachIMSI != rule.IMSI || req.InitialAPN != rule.InitialAPN {
+			continue
+		}
+		sel, err := selectionFromAddress(NodeSGW, rule.SGWAddress, "s11", SourceSubscriberYAML)
+		if err != nil {
+			return nil, fmt.Errorf("SGW selection for subscriber_sgws[%d]: %w", i, err)
+		}
+		sel.Field = fmt.Sprintf("gateway_selection.subscriber_sgws[%d].sgw_address", i)
+		s.logSelection(sel)
+		return sel, nil
+	}
+
+	if site := s.gatewaySite(req.ServingPLMN, req.ServingTAC, req.GlobalENBID); site != nil {
+		sel, err := selectionFromAddress(NodeSGW, site.SGWAddress, "s11", SourceSiteYAML)
+		if err != nil {
+			return nil, fmt.Errorf("SGW selection for site %q: %w", site.Name, err)
+		}
+		sel.Field = "gateway_selection.sites[" + site.Name + "].sgw_address"
+		s.logSelection(sel)
+		return sel, nil
+	}
+	tac, serving := req.ServingTAC, req.ServingPLMN
 	dnsCfg := s.cfg.GatewaySelection.DNS
 	if dnsCfg.Enabled && dnsCfg.SGWEnabled {
 		root := RootDomain(s.cfg.NF, dnsCfg.RootDomain)
@@ -237,6 +278,48 @@ func (s *Selector) SelectPGWFor(ctx context.Context, req PGWRequest) (*Selection
 	iface, service := "s5-gtp", ServicePGWS5GT
 	if req.Interface == LogicalInterfaceS8 {
 		iface, service = "s8-gtp", ServicePGWS8GT
+	}
+	if site := s.gatewaySite(req.ServingPLMN, req.ServingTAC, req.GlobalENBID); site != nil && sameEndpoint(req.SGWAddress, site.SGWAddress) {
+		if req.Interface == LogicalInterfaceS8 {
+			for _, rule := range site.LocalBreakout {
+				if rule.HomePLMN != req.HPLMN || rule.APN != apn {
+					continue
+				}
+				if apnCfg == nil || !apnCfg.VPLMNAddressAllowed {
+					return nil, fmt.Errorf("local breakout for site %q APN %q is not authorized by the HSS", site.Name, apn)
+				}
+				// This first-stage dynamic selection must never move an existing or
+				// statically assigned HSS anchor, including on an inter-access handover.
+				if req.Handover || len(apnCfg.MIPHomeAgentAddress) != 0 || apnCfg.MIPHomeAgentHost != "" ||
+					apnCfg.PDNGWAllocationType != nil {
+					return nil, fmt.Errorf("local breakout for site %q APN %q cannot replace an HSS anchor or handover session", site.Name, apn)
+				}
+				sel, err := selectionFromAddress(NodePGW, rule.PGWAddress, "s5-gtp", SourceLocalBreakout)
+				if err != nil {
+					return nil, fmt.Errorf("local breakout for site %q: %w", site.Name, err)
+				}
+				sel.Field = "gateway_selection.sites[" + site.Name + "].local_breakout[" + rule.HomePLMN.MCC + "/" + rule.HomePLMN.MNC + "/" + apn + "]"
+				s.logSelection(sel)
+				return sel, nil
+			}
+		}
+		if address, ok := site.PGWAddresses[strings.ToLower(strings.TrimSpace(apn))]; ok {
+			if req.Interface == LogicalInterfaceS8 {
+				if err := req.HPLMN.Validate(); err != nil {
+					return nil, fmt.Errorf("S8 site PGW selection: %w", err)
+				}
+				if req.APNOIReplacement != "" && !validAPNOIReplacement(req.APNOIReplacement) {
+					return nil, fmt.Errorf("S8 site PGW selection: invalid APN-OI-Replacement %q", req.APNOIReplacement)
+				}
+			}
+			sel, err := selectionFromAddress(NodePGW, address, iface, SourceSiteYAML)
+			if err != nil {
+				return nil, fmt.Errorf("PGW selection for site %q APN %q: %w", site.Name, apn, err)
+			}
+			sel.Field = "gateway_selection.sites[" + site.Name + "].pgw_addresses[" + apn + "]"
+			s.logSelection(sel)
+			return sel, nil
+		}
 	}
 	if s.cfg.GatewaySelection.PGW.PreferS6AStatic && apnCfg != nil {
 		if ip := normalizeIP(apnCfg.MIPHomeAgentAddress); ip != nil {
@@ -280,8 +363,15 @@ func (s *Selector) SelectPGWFor(ctx context.Context, req PGWRequest) (*Selection
 			s.logSelection(sel)
 			return sel, nil
 		}
+	} else if strings.TrimSpace(s.cfg.GatewaySelection.PGW.S8PGWAddress) != "" {
+		sel, err := selectionFromAddress(NodePGW, s.cfg.GatewaySelection.PGW.S8PGWAddress, iface, SourceStaticYAML)
+		if err != nil {
+			return nil, fmt.Errorf("S8 PGW selection: gateway_selection.pgw.s8_pgw_address: %w", err)
+		}
+		s.logSelection(sel)
+		return sel, nil
 	}
-	err := errors.New("PGW selection failed: no S6a PGW, DNS disabled/failed, and no configured PGW address available")
+	err := errors.New("PGW selection failed: no S6a PGW, DNS disabled/failed, and no interface-appropriate static PGW address available")
 	s.log.Warn("gateway selection failed", zap.String("node_type", "PGW"), zap.String("source", SourceFailure), zap.Error(err))
 	return nil, err
 }
@@ -624,6 +714,12 @@ func splitHostPortDefault(raw string, defaultPort int) (string, int, error) {
 	port, err := strconv.Atoi(portText)
 	if err != nil {
 		return "", 0, err
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", 0, errors.New("empty host")
+	}
+	if port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("port %d is outside 1..65535", port)
 	}
 	return host, port, nil
 }

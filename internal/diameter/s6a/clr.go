@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s6a
 
 import (
@@ -37,8 +39,8 @@ func (h *Handlers) handleCLR(c diam.Conn, m *diam.Message) {
 	// Send Cancel-Location-Answer
 	a := m.Answer(diam.Success)
 	a.InsertAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String(clr.SessionID)))
-	a.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginHost))
-	a.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginRealm))
+	a.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginHost))
+	a.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginRealm))
 	a.NewAVP(avp.AuthSessionState, avp.Mbit, 0, datatype.Enumerated(clr.AuthSessionState))
 	if _, err := a.WriteTo(c); err != nil {
 		h.log.Warn("s6a: CLA write error", zap.Error(err))
@@ -56,12 +58,16 @@ func (h *Handlers) handleCLR(c diam.Conn, m *diam.Message) {
 			h.log.Info("s6a: CLR: UE found, triggering detach",
 				zap.String("imsi", clr.UserName),
 				zap.Uint32("mme_ue_id", mmeUEID))
-			// Clean up S-GW session and S1AP resources.
+			// The runtime callback publishes terminal ownership and quiesces
+			// admitted MME operations before S1/S11 cleanup. A standalone S6a
+			// handler without that callback still removes the registry owner.
+			removed := false
 			if h.detachFn != nil {
-				h.detachFn(ue)
+				removed = h.detachFn(ue)
+			} else {
+				removed = h.ueManager.Remove(ue)
 			}
-			h.ueManager.Remove(ue)
-			if wasRegistered {
+			if removed && wasRegistered {
 				metrics.AttachedUEs.Dec()
 			}
 		}
@@ -97,8 +103,8 @@ func (h *Handlers) handleIDR(c diam.Conn, m *diam.Message) {
 	// Send Insert-Subscriber-Data-Answer
 	a := m.Answer(diam.Success)
 	a.InsertAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String(idr.SessionID)))
-	a.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginHost))
-	a.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.diameterCfg.OriginRealm))
+	a.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginHost))
+	a.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity(h.nfCfg.OriginRealm))
 	a.NewAVP(avp.AuthSessionState, avp.Mbit, 0, datatype.Enumerated(idr.AuthSessionState))
 	if _, err := a.WriteTo(c); err != nil {
 		h.log.Warn("s6a: IDA write error", zap.Error(err))
@@ -120,6 +126,10 @@ func (h *Handlers) handleIDR(c diam.Conn, m *diam.Message) {
 	for _, zc := range idr.SubscriptionData.RegionalSubscriptionZoneCode {
 		regionalZoneCodes = append(regionalZoneCodes, []byte(zc))
 	}
+	lifetime, ok := h.ueManager.AcquireOperationLifetime(ue)
+	if !ok {
+		return
+	}
 	ue.Lock()
 	ue.AccessRestrictionData = restriction
 	// Regional-Subscription-Zone-Code: stored only, no enforcement (see
@@ -129,17 +139,20 @@ func (h *Handlers) handleIDR(c diam.Conn, m *diam.Message) {
 	wasRegistered := ue.EMMState == emm.StateRegistered
 	restricted := ue.LTEAccessRestricted()
 	ue.Unlock()
+	lifetime.Release()
 	if !restricted {
 		return
 	}
 	h.log.Info("s6a: IDR: UE now WB-E-UTRAN restricted, triggering detach",
 		zap.String("imsi", idr.UserName),
 		zap.Uint32("mme_ue_id", mmeUEID))
+	removed := false
 	if h.detachFn != nil {
-		h.detachFn(ue)
+		removed = h.detachFn(ue)
+	} else {
+		removed = h.ueManager.Remove(ue)
 	}
-	h.ueManager.Remove(ue)
-	if wasRegistered {
+	if removed && wasRegistered {
 		metrics.AttachedUEs.Dec()
 	}
 }

@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 package s1ap
 
 import (
@@ -88,7 +90,7 @@ func (s *Server) SendSBcAPWarningForPeer(peer string, procedure uint8, req *sbca
 		s.pwsTransactionMu.Unlock()
 		tx = &pwsTransaction{baseKey: baseKey, peer: peer, procedure: procedure, messageID: req.MessageIdentifier, serial: req.SerialNumber, pending: make(map[string]struct{}, len(targets))}
 		for _, target := range targets {
-			tx.pending[target] = struct{}{}
+			tx.pending[pwsAssociationTargetKey(target)] = struct{}{}
 		}
 		// Store before queuing requests: a fast eNB response must never race
 		// transaction installation and be silently dropped.
@@ -96,11 +98,13 @@ func (s *Server) SendSBcAPWarningForPeer(peer string, procedure uint8, req *sbca
 		go s.expirePWSTransaction(tx, timeout)
 	}
 	var sent []string
-	for _, remote := range targets {
-		if err := s.sendToAddr(remote, message); err != nil {
+	for _, target := range targets {
+		remote := target.Remote
+		targetKey := pwsAssociationTargetKey(target)
+		if err := s.sendToAssociation(remote, target.AssociationEpoch, message); err != nil {
 			if tx != nil {
 				tx.mu.Lock()
-				delete(tx.pending, remote)
+				delete(tx.pending, targetKey)
 				tx.mu.Unlock()
 			}
 			continue
@@ -158,6 +162,10 @@ func pwsResponseKey(procedure uint8, messageID, serial [2]byte) string {
 }
 
 func (s *Server) handlePWSResponse(remote string, procedure uint8, ies []pdu.ProtocolIE) {
+	s.handlePWSResponseOnAssociation(remote, s.currentAssociationEpoch(remote), procedure, ies)
+}
+
+func (s *Server) handlePWSResponseOnAssociation(remote string, associationEpoch uint64, procedure uint8, ies []pdu.ProtocolIE) {
 	var messageID, serial [2]byte
 	var haveMessageID, haveSerial bool
 	var areas *sbcap.AreaList
@@ -218,9 +226,10 @@ func (s *Server) handlePWSResponse(remote string, procedure uint8, ies []pdu.Pro
 			return true
 		}
 		tx.mu.Lock()
-		_, waiting := tx.pending[remote]
+		targetKey := pwsAssociationTargetKey(pagingTarget{Remote: remote, AssociationEpoch: associationEpoch})
+		_, waiting := tx.pending[targetKey]
 		if waiting {
-			delete(tx.pending, remote)
+			delete(tx.pending, targetKey)
 			if areas != nil {
 				tx.areaLists = append(tx.areaLists, *areas)
 			} else if procedure == pdu.ProcKill {
@@ -374,34 +383,34 @@ func sbcapMessageID(value []byte) ([2]byte, error) {
 	return out, nil
 }
 
-func (s *Server) resolveSBcAPTargets(req *sbcap.WarningRequest) ([]string, error) {
+func (s *Server) resolveSBcAPTargets(req *sbcap.WarningRequest) ([]pagingTarget, error) {
 	if len(req.GlobalENBID) != 0 {
 		global, err := ies.DecodeGlobalENBID(req.GlobalENBID)
 		if err != nil {
 			return nil, fmt.Errorf("s1ap: invalid SBc-AP Global eNB ID: %w", err)
 		}
-		var selected []string
+		var selected []pagingTarget
 		s.enbs.Range(func(key, value any) bool {
 			enb := value.(*ENBContext)
 			enb.mu.Lock()
 			match := enb.SetupComplete && enb.GlobalENBID.Serialise() == global.Serialise()
-			remote := enb.RemoteAddr
+			target := pagingTarget{Remote: enb.RemoteAddr, AssociationEpoch: enb.AssociationEpoch}
 			enb.mu.Unlock()
 			if match {
-				selected = append(selected, remote)
+				selected = append(selected, target)
 			}
 			return true
 		})
 		return selected, nil
 	}
 	if len(req.TAIList) == 0 {
-		return s.allENBAddrs(), nil
+		return s.allENBTargets(), nil
 	}
 	tais, err := sbcap.DecodeTAIList(req.TAIList)
 	if err != nil {
 		return nil, err
 	}
-	selected := make(map[string]struct{})
+	selected := make(map[string]pagingTarget)
 	for _, target := range tais {
 		mcc, mnc, err := ies.DecodePLMN(target.PLMN[:])
 		if err != nil {
@@ -420,7 +429,8 @@ func (s *Server) resolveSBcAPTargets(req *sbcap.WarningRequest) ([]string, error
 				}
 				for _, plmn := range served.BroadcastPLMNs {
 					if plmn.MCC == mcc && plmn.MNC == mnc {
-						selected[enb.RemoteAddr] = struct{}{}
+						target := pagingTarget{Remote: enb.RemoteAddr, AssociationEpoch: enb.AssociationEpoch}
+						selected[pwsAssociationTargetKey(target)] = target
 						return true
 					}
 				}
@@ -428,11 +438,15 @@ func (s *Server) resolveSBcAPTargets(req *sbcap.WarningRequest) ([]string, error
 			return true
 		})
 	}
-	addrs := make([]string, 0, len(selected))
-	for remote := range selected {
-		addrs = append(addrs, remote)
+	targets := make([]pagingTarget, 0, len(selected))
+	for _, target := range selected {
+		targets = append(targets, target)
 	}
-	return addrs, nil
+	return targets, nil
+}
+
+func pwsAssociationTargetKey(target pagingTarget) string {
+	return fmt.Sprintf("%s@%d", target.Remote, target.AssociationEpoch)
 }
 
 func (s *Server) buildPWSRequest(procedure uint8, req *sbcap.WarningRequest) ([]byte, error) {

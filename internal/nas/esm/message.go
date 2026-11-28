@@ -1,3 +1,5 @@
+// Modified for the Lodestar Networks distribution of VectorCore MME.
+
 // Package esm implements EPS Session Management NAS messages (3GPP TS 24.301).
 package esm
 
@@ -38,7 +40,8 @@ const (
 	ESMCauseUserAuthenticationFailed   uint8 = 0x1D
 	ESMCauseRequestRejectedBySGW       uint8 = 0x1E
 	ESMCauseRequestRejectedUnspecified uint8 = 0x1F
-	ESMCauseServiceOptionNotSupported  uint8 = 0x21
+	ESMCauseServiceOptionNotSupported  uint8 = 0x20
+	ESMCauseServiceOptionNotSubscribed uint8 = 0x21
 	ESMCauseRegularDeactivation        uint8 = 0x24
 	ESMCausePDNTypeIPv4OnlyAllowed     uint8 = 0x32
 	ESMCausePDNTypeIPv6OnlyAllowed     uint8 = 0x33
