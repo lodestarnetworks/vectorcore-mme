@@ -251,6 +251,11 @@ func handoverTargetWasReleasedLocked(ue *uecontext.Context, remote string, epoch
 	return ok && old.Epoch == epoch && (!old.HasENBID || old.ENBID == enbID)
 }
 
+func handoverTargetReleaseGuardedLocked(ue *uecontext.Context, remote string, epoch uint64, enbID uint32) bool {
+	old, ok := ue.HOUnsettledTargets[remote]
+	return (ok && old.Epoch == epoch && old.HasENBID && old.ENBID == enbID) || handoverTargetWasReleasedLocked(ue, remote, epoch, enbID)
+}
+
 func (s *Server) reusedHandoverReleaseAdmission(remote string, epoch uint64, mmeID, enbID uint32) func() error {
 	if !s.s1HandoverAllowed() {
 		return nil
@@ -261,9 +266,7 @@ func (s *Server) reusedHandoverReleaseAdmission(remote string, epoch uint64, mme
 	}
 	ue.Lock()
 	generation := ue.S1BindingGeneration
-	old, recorded := ue.HOUnsettledTargets[remote]
-	pending := recorded && old.Epoch == epoch && old.HasENBID && old.ENBID == enbID
-	matches := ue.ENBGlobalID == remote && ue.S1AssociationEpoch == epoch && ue.ENBS1APID == enbID && (pending || handoverTargetWasReleasedLocked(ue, remote, epoch, enbID))
+	matches := ue.ENBGlobalID == remote && ue.S1AssociationEpoch == epoch && ue.ENBS1APID == enbID && handoverTargetReleaseGuardedLocked(ue, remote, epoch, enbID)
 	ue.Unlock()
 	if !matches {
 		return nil

@@ -848,8 +848,10 @@ func (s *Server) beginReleaseCompleteOperation(remoteAddr string, p *pdu.PDU, mm
 		exactRelease := ue.S1ReleasePending && ue.S1ReleaseENBAddr == remoteAddr &&
 			ue.S1ReleaseAssociationEpoch == epoch && ue.S1ReleaseENBID == enbUEID
 		terminalRelease := !ue.S1TerminalRemovalPending || ue.S1TerminalAwaitReleaseComplete
+		guarded := exactCurrent && handoverTargetReleaseGuardedLocked(ue, remoteAddr, epoch, enbUEID)
+		commandOwned := !guarded || (ue.HOReleaseCommandGeneration != nil && *ue.HOReleaseCommandGeneration == ue.S1BindingGeneration)
 		admissible := ownerOK && owner == ue && lifetime.Valid() && s.s1Replacements[ue] == nil &&
-			!ue.S1ResetPending && terminalRelease && (exactCurrent || exactRelease)
+			!ue.S1ResetPending && terminalRelease && commandOwned && (exactCurrent || exactRelease)
 		valid = admissible && ue.S1DDNDispatchOperations == 0
 		var drained chan struct{}
 		if admissible && !valid {
@@ -862,6 +864,9 @@ func (s *Server) beginReleaseCompleteOperation(remoteAddr string, p *pdu.PDU, mm
 			drained = ue.S1DDNDrained
 		}
 		if valid {
+			if guarded {
+				ue.HOReleaseCommandGeneration = nil
+			}
 			ue.S1AssociationOperations++
 		}
 		ue.Unlock()
