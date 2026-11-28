@@ -37,22 +37,28 @@ func DecodeSONTransferRouting(data []byte) (SONTransferRouting, error) {
 	if ext != 0 {
 		r.additions()
 	}
-	if r.err == nil {
-		if r.Remaining() > 7 {
-			r.err = fmt.Errorf("trailing octets")
-		} else if r.Remaining() > 0 && r.bits(r.Remaining()) != 0 {
-			r.err = fmt.Errorf("nonzero trailing padding")
-		}
-	}
-	if r.err != nil {
-		return SONTransferRouting{}, fmt.Errorf("ies: SONConfigurationTransfer: %w", r.err)
+	if err := r.finish(); err != nil {
+		return SONTransferRouting{}, fmt.Errorf("ies: SONConfigurationTransfer: %w", err)
 	}
 	return out, nil
 }
 
 type sonTransferReader struct {
 	*aper.BitReader
-	err error
+	err            error
+	handoverTarget bool
+}
+
+func (r *sonTransferReader) finish() error {
+	if r.err == nil {
+		if r.Remaining() > 7 {
+			return fmt.Errorf("trailing octets")
+		}
+		if n := r.Remaining(); n > 0 && r.bits(n) != 0 {
+			return fmt.Errorf("nonzero trailing padding")
+		}
+	}
+	return r.err
 }
 
 func (r *sonTransferReader) bit() uint64 { return r.bits(1) }
@@ -120,6 +126,12 @@ func (r *sonTransferReader) plmn() (string, string, [3]byte) {
 	}
 	mcc, mnc, err := DecodePLMN(raw)
 	r.err = err
+	if err == nil && r.handoverTarget && raw[1]>>4 != 0x0f {
+		// TS 24.008 PLMN Identity places MNC digits 1 and 2 in the last
+		// octet and digit 3 in the high nibble of the middle octet.
+		// Existing SON/S1 Setup peers use the legacy DecodePLMN ordering.
+		mnc = fmt.Sprintf("%d%d%d", raw[2]&0x0f, raw[2]>>4, raw[1]>>4)
+	}
 	return mcc, mnc, encoded
 }
 
@@ -234,8 +246,16 @@ func (r *sonTransferReader) x2Information() {
 func (r *sonTransferReader) extensions() {
 	count := r.number(1, 65535)
 	for i := int64(0); i < count && r.err == nil; i++ {
-		r.number(0, 65535)
-		if r.number(0, 2) > 2 {
+		id := r.number(0, 65535)
+		criticality := r.number(0, 2)
+		if r.err != nil {
+			return
+		}
+		if r.handoverTarget && criticality == int64(aper.CriticalityReject) {
+			r.err = fmt.Errorf("unsupported required extension %d", id)
+			return
+		}
+		if criticality > 2 {
 			r.err = fmt.Errorf("invalid extension criticality")
 		}
 		r.open()
