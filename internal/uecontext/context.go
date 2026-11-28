@@ -695,6 +695,10 @@ type Context struct {
 	// waits; the operation finish that leaves no DDN dispatch in flight
 	// closes and clears it. Kept last so earlier field offsets are unchanged.
 	S1DDNDrained chan struct{}
+	// S1OperationsDrained is runtime-only. A DDN for an exact S11 session that
+	// finds an unrelated S1 operation in flight creates it and waits; the
+	// operation finish that leaves only DDN operations closes and clears it.
+	S1OperationsDrained chan struct{}
 }
 
 // LockULNASReservation starts one atomic verify-and-publish section for an

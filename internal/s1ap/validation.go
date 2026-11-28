@@ -364,6 +364,10 @@ func signalTerminalQuiesceLocked(ue *uecontext.Context) {
 		close(ue.S1DDNDrained)
 		ue.S1DDNDrained = nil
 	}
+	if ue.S1OperationsDrained != nil && ue.S1AssociationOperations <= ue.S1DDNDispatchOperations {
+		close(ue.S1OperationsDrained)
+		ue.S1OperationsDrained = nil
+	}
 }
 
 // beginUEDetachTerminal publishes the UE-originated Detach gate before any

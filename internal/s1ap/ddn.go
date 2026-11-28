@@ -153,9 +153,33 @@ func (s *Server) HandleDownlinkDataNotification(peer string, req *gtpv2.Downlink
 	}
 
 	ingress := s.beginS1DDNSessionIngress(peer, req.TEID, requestedEBIs, requestedCause)
+	if ingress.Lifetime == nil && ingress.Busy != nil {
+		// Another S1 operation on this UE is in flight. These are short and
+		// each S11 request runs on its own goroutine, so wait for it (bounded
+		// below the SGW's T3-RESPONSE, TS 29.274 clause 7.6) and retry rather
+		// than refuse a session that exists.
+		deadline := time.Now().Add(s.ddnIngressBusyTimeout())
+		for ingress.Lifetime == nil && ingress.Busy != nil {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-ingress.Busy:
+			case <-timer.C:
+			}
+			timer.Stop()
+			ingress = s.beginS1DDNSessionIngress(peer, req.TEID, requestedEBIs, requestedCause)
+		}
+	}
 	if ingress.Lifetime == nil {
 		if !ingress.ResetWon {
-			s.log.Warn("s11: Downlink Data Notification exact session lookup miss",
+			message := "s11: Downlink Data Notification exact session lookup miss"
+			if ingress.Busy != nil {
+				message = "s11: Downlink Data Notification refused: UE still busy with another S1 operation"
+			}
+			s.log.Warn(message,
 				zap.String("event", "ddn_received"),
 				zap.String("peer", peer),
 				zap.Uint32("header_teid", req.TEID),
@@ -681,6 +705,19 @@ func (s *Server) validateDDNLocked(ue *uecontext.Context, pdn *uecontext.PDNCont
 		}
 	}
 	return responseTEID, failurePeer, gtpv2.CauseRequestAccepted
+}
+
+// defaultDDNIngressBusyWait bounds how long a DDN for an exact session waits
+// for an unrelated S1 operation on the same UE. It stays below the SGW's
+// GTP-C T3-RESPONSE (1 s on the Lodestar SGW-C) so the answer normally
+// precedes a retransmission.
+const defaultDDNIngressBusyWait = 500 * time.Millisecond
+
+func (s *Server) ddnIngressBusyTimeout() time.Duration {
+	if s.ddnIngressBusyWait > 0 {
+		return s.ddnIngressBusyWait
+	}
+	return defaultDDNIngressBusyWait
 }
 
 // ordinaryS1ReleaseBarrierType names the DDN deferral used while an ordinary

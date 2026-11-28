@@ -523,6 +523,7 @@ type Server struct {
 	beforeInitialContextSetupDDNWait     func(*uecontext.Context, uint64)
 	afterReleaseCompleteAdmitted         func(*uecontext.Context, *uecontext.LifetimeLease)
 	releaseCompleteDDNWait               time.Duration // zero selects defaultReleaseCompleteDDNWait
+	ddnIngressBusyWait                   time.Duration // zero selects defaultDDNIngressBusyWait
 	postAssociationMessageValidation     func(string, uint64)
 	afterUEAssociatedOperationAdmitted   func(*uecontext.Context)
 	afterPathSwitchReserved              func(*uecontext.Context, *uecontext.LifetimeLease)

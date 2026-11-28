@@ -76,6 +76,10 @@ type s11SessionIngress struct {
 	ResponseTEID uint32
 	Cause        uint8
 	ResetWon     bool
+	// Busy is set when the exact session exists and only an unrelated S1
+	// operation on the UE refused admission. It is closed when that
+	// operation leaves; the caller may then retry the ingress.
+	Busy chan struct{}
 }
 
 // networkBearerSessionIngress owns the bounded admission of one inbound
@@ -890,6 +894,23 @@ func (s *Server) beginS1DDNSessionIngress(peer string, localTEID uint32, request
 		noUnrelatedOperation &&
 		(accessBarrier || candidate.ECMState != emm.ECMConnected ||
 			!s.associationUnavailable(candidate.ENBGlobalID, candidate.S1AssociationEpoch))
+	// An exact, otherwise admissible DDN that is refused only because another
+	// S1 operation on this UE is in flight is busy, not a lookup miss. Hand
+	// the caller a signal closed when that operation leaves, so it can retry.
+	busy := !valid && sessionExact && requestExact && !resetWon && !terminalWon &&
+		!candidate.S1InitialUEOwnerPending && !candidate.S1PathSwitchPending &&
+		candidate.HOState == uecontext.HOStateNone &&
+		candidate.S1DDNDispatchOperations != ^uint32(0) && candidate.S1AssociationOperations != ^uint32(0) &&
+		ddnCountsCoherent && !noUnrelatedOperation &&
+		(candidate.ECMState != emm.ECMConnected ||
+			!s.associationUnavailable(candidate.ENBGlobalID, candidate.S1AssociationEpoch))
+	var drained chan struct{}
+	if busy {
+		if candidate.S1OperationsDrained == nil {
+			candidate.S1OperationsDrained = make(chan struct{})
+		}
+		drained = candidate.S1OperationsDrained
+	}
 	var claim *s11SessionClaim
 	responseTEID := uint32(0)
 	if sessionExact {
@@ -921,7 +942,11 @@ func (s *Server) beginS1DDNSessionIngress(peer string, localTEID uint32, request
 			// abnormal condition, not a context lookup miss.
 			rejectCause = gtpv2.CauseSystemFailure
 		}
-		return s11SessionIngress{ResponseTEID: responseTEID, Cause: rejectCause, ResetWon: resetWon}
+		if busy {
+			// The same reasoning applies if the caller gives up waiting.
+			rejectCause = gtpv2.CauseSystemFailure
+		}
+		return s11SessionIngress{ResponseTEID: responseTEID, Cause: rejectCause, ResetWon: resetWon, Busy: drained}
 	}
 	cause := requestCause
 	if cause == gtpv2.CauseRequestAccepted && !requestExact {
