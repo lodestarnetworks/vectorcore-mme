@@ -17,6 +17,7 @@ func TestRecoverySnapshotPreservesInternetAddressFamiliesAndIPv4IMS(t *testing.T
 		t.Run(recoveryPDNTypeName(pdnType, nil, nil), func(t *testing.T) {
 			guti := &emm.GUTI{PLMN: [3]byte{0x00, 0xf1, 0x10}, MMEGI: 1, MMEC: 1, MTMSI: 900}
 			internet := &uecontext.PDNContext{
+				ConfirmedPGWControl: net.ParseIP("192.0.2.21"), ConfirmedPGWTEID: 201, ConfirmedPGWUser: net.ParseIP("198.51.100.21"), ConfirmedPGWUserTEID: 301,
 				APN: "internet", PDNType: pdnType, NetworkPDNType: pdnType,
 				RequestedPDNType: gtpv2.PDNTypeIPv4v6, SubscribedPDNType: gtpv2.PDNTypeIPv4v6,
 				DefaultEBI: 5, LocalS11TEID: 0x1000, SGWC_TEID: 0x2000,
@@ -30,6 +31,7 @@ func TestRecoverySnapshotPreservesInternetAddressFamiliesAndIPv4IMS(t *testing.T
 				internet.IPv6PrefixLength = 64
 			}
 			ims := &uecontext.PDNContext{
+				ConfirmedPGWControl: net.ParseIP("192.0.2.22"), ConfirmedPGWTEID: 202, ConfirmedPGWUser: net.ParseIP("198.51.100.22"), ConfirmedPGWUserTEID: 302,
 				APN: "ims", PDNType: gtpv2.PDNTypeIPv4, NetworkPDNType: gtpv2.PDNTypeIPv4,
 				RequestedPDNType: gtpv2.PDNTypeIPv4v6, SubscribedPDNType: gtpv2.PDNTypeIPv4,
 				DefaultEBI: 6, LocalS11TEID: 0x1000, SGWC_TEID: 0x2000,
@@ -65,6 +67,13 @@ func TestRecoverySnapshotPreservesInternetAddressFamiliesAndIPv4IMS(t *testing.T
 			gotInternet, gotIMS := restored.PDNs["internet"], restored.PDNs["ims"]
 			if gotInternet == nil || gotIMS == nil {
 				t.Fatalf("missing Internet or IMS PDN: %+v", restored.PDNs)
+			}
+			if !gotInternet.ConfirmedPGWControl.Equal(internet.ConfirmedPGWControl) || gotInternet.ConfirmedPGWTEID != 201 ||
+				!gotIMS.ConfirmedPGWControl.Equal(ims.ConfirmedPGWControl) || gotIMS.ConfirmedPGWTEID != 202 ||
+				!gotInternet.ConfirmedPGWUser.Equal(internet.ConfirmedPGWUser) || gotInternet.ConfirmedPGWUserTEID != 301 ||
+				!gotIMS.ConfirmedPGWUser.Equal(ims.ConfirmedPGWUser) || gotIMS.ConfirmedPGWUserTEID != 302 ||
+				sess.PGWIP != "192.0.2.21" || sess.PGWTEID != 201 {
+				t.Fatal("recovery lost the authenticated session's independent PGW endpoints")
 			}
 			if gotInternet.NetworkPDNType != pdnType || restored.NetworkPDNType != pdnType ||
 				!gotInternet.UEIPv4.Equal(internet.UEIPv4) || !gotInternet.UEIPv6.Equal(internet.UEIPv6) ||
@@ -121,5 +130,32 @@ func TestRecoveryRejectsIPv6IMSBeforePublishingContext(t *testing.T) {
 				t.Fatal("rejected IMS recovery published UE or S11 state")
 			}
 		})
+	}
+}
+
+func TestLegacyConfiguredPGWDoesNotConfirmTunnels(t *testing.T) {
+	pdns := recoveryPDNsFromRecord(&models.SessionRecoveryRecord{APN: "internet", PGWIP: "192.0.2.21", PGWTEID: 201})
+	if len(pdns) != 1 || pdns[0].ConfirmedPGWTEID != 0 || pdns[0].ConfirmedPGWControl != nil || pdns[0].ConfirmedPGWUser != nil || pdns[0].ConfirmedPGWUserTEID != 0 {
+		t.Fatal("historical routing hint was promoted to confirmed ownership")
+	}
+}
+
+func TestPDNConfirmedEndpointPairsAndOptions(t *testing.T) {
+	pdn := &uecontext.PDNContext{}
+	resp := &gtpv2.CreateSessionResponse{PGWC_IP: net.ParseIP("192.0.2.21"), PGWC_TEID: 201, PGWU_IP: net.ParseIP("198.51.100.22"), PGWU_TEID: 302, HasAPNRestriction: true}
+	recordPDNGatewayEndpoints(pdn, resp)
+	resp.PGWU_IP[15]++
+	if pdn.ConfirmedPGWTEID != 201 || pdn.ConfirmedPGWUserTEID != 302 || !pdn.ConfirmedPGWUser.Equal(net.ParseIP("198.51.100.22")) ||
+		pdn.SelectionMode == nil || *pdn.SelectionMode != gtpv2.SelectionModeMS || pdn.APNRestriction == nil || *pdn.APNRestriction != 0 {
+		t.Fatalf("lost or aliased gateway metadata: %+v", pdn)
+	}
+	for _, snap := range []recoveryPDNSnapshot{
+		{ConfirmedPGWControl: "192.0.2.21", ConfirmedPGWUserTEID: 302},
+		{ConfirmedPGWControl: "224.0.0.1", ConfirmedPGWTEID: 201, ConfirmedPGWUser: "0.0.0.0", ConfirmedPGWUserTEID: 302},
+	} {
+		got := recoveryPDNFromSnapshot(snap)
+		if got.ConfirmedPGWControl != nil || got.ConfirmedPGWUser != nil || got.ConfirmedPGWTEID != 0 || got.ConfirmedPGWUserTEID != 0 {
+			t.Fatalf("incomplete endpoint was restored: %+v", got)
+		}
 	}
 }

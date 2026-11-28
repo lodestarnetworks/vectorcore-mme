@@ -87,11 +87,14 @@ type obsoleteS1CleanupOwner struct {
 // cancel it and own the tuple. After admission, Reset joins done and therefore
 // cannot acknowledge before the release attempt and tombstone settlement.
 type temporaryS1ReleaseOwner struct {
-	token     uint64
-	mmeUEID   uint32
-	admitted  bool
-	cancelled bool
-	done      chan struct{}
+	// An obsolete handover source has its own Release Complete/Reset owner.
+	// Its transient write reservation only fences reuse and orders the writer.
+	obsoleteSource bool
+	token          uint64
+	mmeUEID        uint32
+	admitted       bool
+	cancelled      bool
+	done           chan struct{}
 }
 
 // s1AssociationResetAdmission is the association-epoch-wide ordering barrier
@@ -175,6 +178,21 @@ func (s *Server) lockS1TupleMutation(ue *uecontext.Context, newRemote string, ne
 		if reservation.owner == ue || (newRemote != "" && key == newKey) {
 			s.s1TupleMutationMu.Unlock()
 			return nil, fmt.Errorf("S1 tuple mutation conflicts with Reset reservation remote=%q epoch=%d enb=%d", key.Remote, key.Epoch, key.ENBID)
+		}
+	}
+	if newRemote != "" {
+		if raw, found := s.handoverTargets.Load(newKey); found && (ue == nil || raw.(handoverTargetReservation).mmeID != ue.MMEUES1APID) {
+			s.s1TupleMutationMu.Unlock()
+			return nil, fmt.Errorf("target radio connection already reserved for mobility")
+		}
+	}
+	if ue != nil && newRemote != "" && s.s1HandoverAllowed() {
+		ue.Lock()
+		old, pending := ue.HOUnsettledTargets[newRemote]
+		ue.Unlock()
+		if pending && old.Epoch == newEpoch && (!old.HasENBID || old.ENBID == newENBID) {
+			s.s1TupleMutationMu.Unlock()
+			return nil, fmt.Errorf("previous target radio connection is awaiting Release Complete")
 		}
 	}
 	if s.afterS1TupleMutationLocked != nil {
@@ -290,8 +308,8 @@ func (s *Server) reservePartialResetTupleLocked(remote string, epoch uint64, ite
 	for _, ue := range s.ueManager.List() {
 		ue.Lock()
 		currentMatch := ue.ENBGlobalID == remote && ue.S1AssociationEpoch == epoch && ue.ENBS1APID == enbID
-		targetMatch := ue.S1PathSwitchPending && ue.S1PathSwitchRemote == remote &&
-			ue.S1PathSwitchAssociationEpoch == epoch && ue.S1PathSwitchENBID == enbID
+		targetRemote, targetEpoch, targetID, hasTargetID := handoverTargetEndpointLocked(ue)
+		targetMatch := hasTargetID && remote == targetRemote && epoch == targetEpoch && enbID == targetID
 		_, pendingResetMatch := pendingS1ResetEndpointLocked(ue, remote, epoch, item)
 		if (currentMatch || targetMatch || pendingResetMatch) &&
 			(!item.HasMMEUEID || ue.MMEUES1APID == item.MMEUEID) {
@@ -337,13 +355,13 @@ func (s *Server) reservePartialResetTupleLocked(remote string, epoch uint64, ite
 		result.temporaryReleaseCancelled = true
 		result.temporaryReleaseDone = pendingRelease.done
 	}
-	if tombstoneCount == 0 && pendingRelease != nil && pendingRelease.admitted && len(matches) == 1 && pendingRelease.mmeUEID == matches[0].mmeID {
+	if tombstoneCount == 0 && pendingRelease != nil && !pendingRelease.obsoleteSource && pendingRelease.admitted && len(matches) == 1 && pendingRelease.mmeUEID == matches[0].mmeID {
 		matches = nil
 		result.released = 1
 		result.temporaryReleaseDone = pendingRelease.done
 	} else {
 		result.released = tombstoneCount
-		if pendingRelease != nil && pendingRelease.admitted {
+		if pendingRelease != nil && pendingRelease.admitted && !pendingRelease.obsoleteSource {
 			result.released++
 		}
 		if pendingRelease != nil && pendingRelease.admitted {
@@ -407,6 +425,12 @@ func (s *Server) reservePartialResetMMEOnly(remote string, epoch uint64, mmeID u
 	if ue, ok := s.ueManager.GetByMMEID(mmeID); ok && ue != nil {
 		ue.Lock()
 		if enbID, pending := pendingS1ResetEndpointLocked(ue, remote, epoch, resetConnectionItem{HasMMEUEID: true, MMEUEID: mmeID}); pending {
+			if _, hasID := pendingS1ResetEndpointLocked(ue, remote, epoch, resetConnectionItem{HasENBUEID: true, ENBUEID: enbID}); !hasID {
+				// Before allocation this MME-only Reset can join its exact UE
+				// barrier, but must not reserve eNB UE ID zero.
+				ue.Unlock()
+				return partialResetENBOnlyReservation{owner: ue}
+			}
 			ue.Unlock()
 			return s.reservePartialResetTupleLocked(remote, epoch, resetConnectionItem{
 				HasMMEUEID: true, MMEUEID: mmeID, HasENBUEID: true, ENBUEID: enbID,
@@ -419,8 +443,7 @@ func (s *Server) reservePartialResetMMEOnly(remote string, epoch uint64, mmeID u
 				HasMMEUEID: true, MMEUEID: mmeID, HasENBUEID: true, ENBUEID: enbID,
 			}, holdThroughAck)
 		}
-		if ue.S1PathSwitchPending && ue.S1PathSwitchRemote == remote && ue.S1PathSwitchAssociationEpoch == epoch {
-			enbID := ue.S1PathSwitchENBID
+		if target, generation, enbID, known := handoverTargetEndpointLocked(ue); known && target == remote && generation == epoch {
 			ue.Unlock()
 			return s.reservePartialResetTupleLocked(remote, epoch, resetConnectionItem{
 				HasMMEUEID: true, MMEUEID: mmeID, HasENBUEID: true, ENBUEID: enbID,

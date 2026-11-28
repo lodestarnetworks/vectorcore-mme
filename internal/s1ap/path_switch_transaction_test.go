@@ -127,7 +127,7 @@ func requireX2Outcome(t *testing.T, w *replacementCaptureWriter, want pdu.PDUTyp
 
 func TestX2PathSwitchAllSessionsAndRepeatedHandover(t *testing.T) {
 	f := newX2TransactionFixture(t)
-	if f.srv.s1AccessMobilityAllowed() {
+	if f.srv.s1HandoverAllowed() {
 		t.Fatal("legacy S1/inter-MME mobility must stay disabled")
 	}
 	reqs := f.begin(t, f.target, 12, 700, 8128)

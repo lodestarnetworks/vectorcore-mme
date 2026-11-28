@@ -38,6 +38,8 @@ type ModifyBearerRequest struct {
 	// updates its C-plane downlink path to point at the new MME.
 	MMEC_TEID uint32
 	MMEC_IP   net.IP
+	// IdleMMERelocation changes the serving MME while the UE has no active radio tunnel.
+	IdleMMERelocation bool
 	// CorrelationID is local-only state used to route asynchronous MBR responses.
 	CorrelationID string
 	// ExpectedMMES11TEID is local-only callback ownership metadata. A response
@@ -91,6 +93,9 @@ func (r *ModifyBearerRequest) Encode(seqNum uint32) []byte {
 }
 
 func (r *ModifyBearerRequest) bearers() []ModifyBearer {
+	if r.IdleMMERelocation {
+		return nil
+	}
 	if len(r.Bearers) > 0 {
 		return r.Bearers
 	}

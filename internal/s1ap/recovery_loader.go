@@ -209,6 +209,11 @@ func recoveryPDNFromSnapshot(snapshot recoveryPDNSnapshot) *uecontext.PDNContext
 		QCI: snapshot.QCI, APNAMBRDown: snapshot.APNAMBRDown, APNAMBRUp: snapshot.APNAMBRUp,
 		State: "recovered-s11-session", LastSuccessfulS11Procedure: "recovery-loader",
 	}
+	// Older rows held only a configured PGW address. Restore each tunnel
+	// exclusively from a complete per-PDN pair recorded after acceptance.
+	pdn.ConfirmedPGWControl, pdn.ConfirmedPGWTEID = confirmedPDNEndpoint(net.ParseIP(snapshot.ConfirmedPGWControl), snapshot.ConfirmedPGWTEID)
+	pdn.ConfirmedPGWUser, pdn.ConfirmedPGWUserTEID = confirmedPDNEndpoint(net.ParseIP(snapshot.ConfirmedPGWUser), snapshot.ConfirmedPGWUserTEID)
+	pdn.APNRestriction, pdn.SelectionMode = snapshot.APNRestriction, snapshot.SelectionMode
 	if ipv6 != nil {
 		pdn.IPv6PrefixLength = snapshot.IPv6PrefixLength
 	}

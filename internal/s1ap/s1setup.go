@@ -523,6 +523,7 @@ type s1ResetCompletion struct {
 	skip                bool
 	rollbackOldGUTI     *emm.GUTI
 	rollbackPendingGUTI *emm.GUTI
+	handoverCleanup     func()
 	networkBearerFinals networkBearerTerminalFinals
 }
 
@@ -536,10 +537,12 @@ func clearPendingS1ResetLocked(ue *uecontext.Context) {
 	ue.S1ResetAssociationEpoch = 0
 	ue.S1ResetMMEID = 0
 	ue.S1ResetENBID = 0
+	ue.S1ResetENBIDUnknown = false
 	ue.S1ResetReason = ""
 	ue.S1ResetOtherRemote = ""
 	ue.S1ResetOtherAssociationEpoch = 0
 	ue.S1ResetOtherENBID = 0
+	ue.S1ResetOtherENBIDUnknown = false
 }
 
 // pendingS1ResetEndpointLocked resolves either exact endpoint retained by an
@@ -553,11 +556,11 @@ func pendingS1ResetEndpointLocked(ue *uecontext.Context, remote string, epoch ui
 		return 0, false
 	}
 	if ue.S1ResetRemote == remote && ue.S1ResetAssociationEpoch == epoch &&
-		(!item.HasENBUEID || item.ENBUEID == ue.S1ResetENBID) {
+		(!item.HasENBUEID || (!ue.S1ResetENBIDUnknown && item.ENBUEID == ue.S1ResetENBID)) {
 		return ue.S1ResetENBID, true
 	}
 	if ue.S1ResetOtherRemote == remote && ue.S1ResetOtherAssociationEpoch == epoch &&
-		(!item.HasENBUEID || item.ENBUEID == ue.S1ResetOtherENBID) {
+		(!item.HasENBUEID || (!ue.S1ResetOtherENBIDUnknown && item.ENBUEID == ue.S1ResetOtherENBID)) {
 		return ue.S1ResetOtherENBID, true
 	}
 	return 0, false
@@ -605,6 +608,30 @@ func (s *Server) applyPendingS1ResetLocked(ue *uecontext.Context) *s1ResetComple
 	exact := ue.ENBGlobalID == ue.S1ResetRemote &&
 		ue.S1AssociationEpoch == ue.S1ResetAssociationEpoch &&
 		ue.MMEUES1APID == ue.S1ResetMMEID && ue.ENBS1APID == ue.S1ResetENBID
+	if ue.HOState == uecontext.HOStatePreparing || ue.HOState == uecontext.HOStateExecuting {
+		targetReset := ue.HOTargetENBAddr == ue.S1ResetRemote && ue.HOTargetAssociationEpoch == ue.S1ResetAssociationEpoch
+		if targetReset || exact {
+			source, sourceEpoch, sourceID := ue.HOSrcENBAddr, ue.HOSrcAssociationEpoch, ue.HOSrcENBS1APID
+			target, targetEpoch := ue.HOTargetENBAddr, ue.HOTargetAssociationEpoch
+			mmeID := ue.MMEUES1APID
+			if !targetReset {
+				completion.handoverCleanup = func() { s.releasePreparingHandover(target, targetEpoch, mmeID) }
+			} else if ue.HOState == uecontext.HOStatePreparing {
+				completion.handoverCleanup = func() {
+					s.sendHandoverPrepFailureOnAssociation(source, sourceEpoch, mmeID, sourceID, ies.EncodeCause(ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified))
+				}
+			}
+			ue.StopTimer("T_HO_PREP")
+			ue.StopTimer("T_HO_EXEC")
+			markUnsettledHandoverLocked(ue)
+			clearHandoverStateLocked(ue)
+			if targetReset && !exact {
+				// The source still owns all gateway tunnels before Notify.
+				completion.skip = true
+				return completion
+			}
+		}
+	}
 	if !exact {
 		completion.skip = true
 		// A failed X2 cleanup can leave a terminal source context while Reset
@@ -717,6 +744,9 @@ func (s *Server) completeS1Reset(completion *s1ResetCompletion) {
 	if completion == nil || completion.ue == nil {
 		return
 	}
+	if completion.handoverCleanup != nil {
+		completion.handoverCleanup()
+	}
 	if completion.skip {
 		return
 	}
@@ -797,16 +827,13 @@ func (s *Server) queueCurrentS1Reset(ue *uecontext.Context, remoteAddr string, a
 	exact := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch &&
 		(!item.HasMMEUEID || ue.MMEUES1APID == item.MMEUEID) &&
 		(!item.HasENBUEID || ue.ENBS1APID == item.ENBUEID)
-	// A target already owns an X2 radio context while the MME is waiting for
-	// the SGW path updates. Reset must join that operation before acknowledging,
-	// even though the authoritative serving tuple still names the source.
-	pathSwitchTarget := ue.S1PathSwitchPending && ue.S1PathSwitchRemote == remoteAddr &&
-		ue.S1PathSwitchAssociationEpoch == associationEpoch &&
+	targetRemote, targetEpoch, targetID, hasTargetID := handoverTargetEndpointLocked(ue)
+	pathSwitchTarget := targetRemote != "" && targetRemote == remoteAddr && targetEpoch == associationEpoch &&
 		(!item.HasMMEUEID || ue.MMEUES1APID == item.MMEUEID) &&
-		(!item.HasENBUEID || ue.S1PathSwitchENBID == item.ENBUEID)
+		(!item.HasENBUEID || (hasTargetID && targetID == item.ENBUEID))
 	resetENBID := ue.ENBS1APID
 	if pathSwitchTarget {
-		resetENBID = ue.S1PathSwitchENBID
+		resetENBID = targetID
 	}
 	pendingENBID, pendingMatch := pendingS1ResetEndpointLocked(ue, remoteAddr, associationEpoch, item)
 	if pendingMatch {
@@ -835,16 +862,18 @@ func (s *Server) queueCurrentS1Reset(ue *uecontext.Context, remoteAddr string, a
 			ue.S1ResetAssociationEpoch = associationEpoch
 			ue.S1ResetMMEID = ue.MMEUES1APID
 			ue.S1ResetENBID = resetENBID
+			ue.S1ResetENBIDUnknown = pathSwitchTarget && !hasTargetID
 			ue.S1ResetReason = reason
-			if ue.S1PathSwitchPending {
+			if targetRemote != "" {
 				if pathSwitchTarget {
 					ue.S1ResetOtherRemote = ue.ENBGlobalID
 					ue.S1ResetOtherAssociationEpoch = ue.S1AssociationEpoch
 					ue.S1ResetOtherENBID = ue.ENBS1APID
 				} else {
-					ue.S1ResetOtherRemote = ue.S1PathSwitchRemote
-					ue.S1ResetOtherAssociationEpoch = ue.S1PathSwitchAssociationEpoch
-					ue.S1ResetOtherENBID = ue.S1PathSwitchENBID
+					ue.S1ResetOtherRemote = targetRemote
+					ue.S1ResetOtherAssociationEpoch = targetEpoch
+					ue.S1ResetOtherENBID = targetID
+					ue.S1ResetOtherENBIDUnknown = !hasTargetID
 				}
 			}
 			ue.S1ResetDone = make(chan struct{})
@@ -1092,7 +1121,8 @@ func (s *Server) handleENBResetOnAssociation(remoteAddr string, associationEpoch
 	for _, ue := range s.ueManager.List() {
 		ue.Lock()
 		currentMatch := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch
-		targetMatch := ue.S1PathSwitchPending && ue.S1PathSwitchRemote == remoteAddr && ue.S1PathSwitchAssociationEpoch == associationEpoch
+		target, targetEpoch, targetID, hasTargetID := handoverTargetEndpointLocked(ue)
+		targetMatch := target != "" && target == remoteAddr && targetEpoch == associationEpoch
 		pendingENBID, pendingMatch := pendingS1ResetEndpointLocked(ue, remoteAddr, associationEpoch, resetConnectionItem{})
 		if !currentMatch && !targetMatch && !pendingMatch {
 			ue.Unlock()
@@ -1101,14 +1131,16 @@ func (s *Server) handleENBResetOnAssociation(remoteAddr string, associationEpoch
 		mmeID := ue.MMEUES1APID
 		enbID := ue.ENBS1APID
 		if targetMatch {
-			enbID = ue.S1PathSwitchENBID
+			enbID = targetID
 		}
+		hasENBID := !targetMatch || hasTargetID
 		if pendingMatch {
 			enbID = pendingENBID
+			_, hasENBID = pendingS1ResetEndpointLocked(ue, remoteAddr, associationEpoch, resetConnectionItem{HasENBUEID: true, ENBUEID: enbID})
 		}
 		ue.Unlock()
 		matched, wasDeferred, done := s.queueCurrentS1Reset(ue, remoteAddr, associationEpoch, resetConnectionItem{
-			HasMMEUEID: true, MMEUEID: mmeID, HasENBUEID: true, ENBUEID: enbID,
+			HasMMEUEID: true, MMEUEID: mmeID, HasENBUEID: hasENBID, ENBUEID: enbID,
 		}, "full-s1-reset")
 		if !matched {
 			continue

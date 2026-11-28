@@ -241,166 +241,63 @@ func TestPathSwitch_NoBearer(t *testing.T) {
 	}
 }
 
+func finishX2ForTest(t *testing.T, f *x2TransactionFixture, enbID uint32) []pdu.ProtocolIE {
+	t.Helper()
+	for _, req := range f.begin(t, f.target, 12, enbID, 8128) {
+		f.complete(req, x2MBRResponse(req), nil)
+	}
+	ack := requireX2Outcome(t, f.targetWriter, pdu.PDUTypeSuccessfulOutcome)
+	waitX2Operations(t, f, 0)
+	fields, err := pdu.DecodeProcedureIEContainer(ack.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fields
+}
+
 func TestPathSwitch_S11Success(t *testing.T) {
-	mock := newMBRMock(nil) // MBR succeeds
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.116:36412"
-	ch := setupSendCapture(srv, addr)
-
-	ue := makeConnectedUEWithBearer(srv, addr)
-	mmeID := ue.MMEUES1APID
-	const newENBUEID uint32 = 300
-	newTEID := uint32(0x99887766)
-	newIP := net.ParseIP("198.51.100.23").To4()
-
-	ieList := buildPathSwitchIEList(mmeID, newENBUEID, 5, newTEID, newIP)
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest}, ieList)
-
-	// Expect Ack PDU (SuccessfulOutcome = 0x20)
-	var ackPDU []byte
-	select {
-	case ackPDU = <-ch:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("no Ack PDU received after successful Path Switch")
+	f := newX2TransactionFixture(t)
+	ack := finishX2ForTest(t, f, 300)
+	f.ue.Lock()
+	defer f.ue.Unlock()
+	if f.ue.ENBGlobalID != f.target || f.ue.S1AssociationEpoch != 12 || f.ue.ENBS1APID != 300 ||
+		f.ue.ENBU_TEID != 0x11223305 || !f.ue.ENBU_IP.Equal(net.ParseIP("198.51.100.163")) {
+		t.Fatal("confirmed Path Switch did not publish the target radio and default tunnel")
 	}
-	if len(ackPDU) < 4 || ackPDU[0] != 0x20 {
-		t.Errorf("expected SuccessfulOutcome PDU (0x20), got 0x%02X", ackPDU[0])
-	}
-
-	// Verify SecurityContext IE (119 = 0x0077) is present in the PDU.
-	found := false
-	for i := 0; i+1 < len(ackPDU); i++ {
-		if uint16(ackPDU[i])<<8|uint16(ackPDU[i+1]) == pdu.IESecurityContext {
-			found = true
-			break
+	for _, field := range ack {
+		if field.ID == pdu.IESecurityContext {
+			if !bytes.Equal(field.Value, encodeSecurityContextIE(f.ue.NH, f.ue.NCC)) {
+				t.Fatal("acknowledged security context differs from committed UE state")
+			}
+			return
 		}
 	}
-	if !found {
-		t.Error("SecurityContext IE (119) not found in Path Switch Ack PDU")
-	}
-
-	// Verify UE context was updated.
-	ue.Lock()
-	updatedENBUEID := ue.ENBS1APID
-	updatedTEID := ue.ENBU_TEID
-	updatedIP := ue.ENBU_IP
-	ue.Unlock()
-
-	if updatedENBUEID != newENBUEID {
-		t.Errorf("ENBS1APID: got %d, want %d", updatedENBUEID, newENBUEID)
-	}
-	if updatedTEID != newTEID {
-		t.Errorf("ENBU_TEID: got %#x, want %#x", updatedTEID, newTEID)
-	}
-	if !updatedIP.Equal(newIP) {
-		t.Errorf("ENBU_IP: got %v, want %v", updatedIP, newIP)
-	}
-
-	if len(mock.mbrCalls) != 1 || mock.mbrCalls[0] != mmeID {
-		t.Errorf("MBR calls: got %v, want [%d]", mock.mbrCalls, mmeID)
-	}
-	if len(mock.reqs) != 1 || len(mock.reqs[0].Bearers) != 1 {
-		t.Fatalf("MBR bearer count: got %+v", mock.reqs)
-	}
-	if got := mock.reqs[0].Bearers[0]; got.EBI != 5 || got.ENBU_TEID != newTEID || !got.ENBU_IP.Equal(newIP) {
-		t.Errorf("MBR bearer: got %+v", got)
-	}
+	t.Fatal("Path Switch Acknowledge omitted SecurityContext")
 }
 
 func TestPathSwitch_IncludesHandoverRestrictionListWhenNRRestricted(t *testing.T) {
-	mock := newMBRMock(nil)
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.118:36412"
-	ch := setupSendCapture(srv, addr)
-
-	ue := makeConnectedUEWithBearer(srv, addr)
-	plmn, _ := ies.EncodePLMN("001", "01")
-	tai := &emm.TAI{TAC: 1}
-	copy(tai.PLMN[:], plmn)
-	ue.Lock()
-	ue.TAI = tai
-	ue.AccessRestrictionData = gateway.AccessRestrictNRAsSecondaryRATInEUTRAN
-	ue.Unlock()
-	mmeID := ue.MMEUES1APID
-
-	ieList := buildPathSwitchIEList(mmeID, 300, 5, 0x99887766, net.ParseIP("198.51.100.23").To4())
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest}, ieList)
-
-	var ackPDU []byte
-	select {
-	case ackPDU = <-ch:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("no Ack PDU received after successful Path Switch")
-	}
-	p, err := pdu.Decode(ackPDU)
-	if err != nil {
-		t.Fatalf("PDU decode error: %v", err)
-	}
-	gotIEs, err := pdu.DecodeIEContainer(p.Value)
-	if err != nil {
-		t.Fatalf("DecodeIEContainer: %v", err)
-	}
-	var got []byte
-	found := false
-	for _, ie := range gotIEs {
-		if ie.ID == pdu.IEHandoverRestrictionList {
-			got = ie.Value
-			found = true
+	f := newX2TransactionFixture(t)
+	f.ue.Lock()
+	f.ue.AccessRestrictionData = gateway.AccessRestrictNRAsSecondaryRATInEUTRAN
+	f.ue.Unlock()
+	for _, field := range finishX2ForTest(t, f, 300) {
+		if field.ID == pdu.IEHandoverRestrictionList {
+			got, restricted, err := ies.DecodeHandoverRestrictionList(field.Value)
+			plmn, _ := ies.EncodePLMN("001", "01")
+			if err != nil || !bytes.Equal(got[:], plmn) || !restricted {
+				t.Fatalf("wrong serving PLMN or NR restriction in Path Switch Acknowledge: %x %t %v", got, restricted, err)
+			}
+			return
 		}
 	}
-	if !found {
-		t.Fatal("Path Switch Ack missing Handover Restriction List IE")
-	}
-	gotPLMN, nrRestricted, err := ies.DecodeHandoverRestrictionList(got)
-	if err != nil {
-		t.Fatalf("DecodeHandoverRestrictionList: %v", err)
-	}
-	if gotPLMN != tai.PLMN {
-		t.Fatalf("servingPLMN got %x, want %x", gotPLMN, tai.PLMN)
-	}
-	if !nrRestricted {
-		t.Fatal("nrRestricted got false, want true")
-	}
+	t.Fatal("Path Switch Acknowledge omitted the subscribed NR restriction")
 }
 
 func TestPathSwitch_OmitsHandoverRestrictionListWhenNotRestricted(t *testing.T) {
-	mock := newMBRMock(nil)
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.119:36412"
-	ch := setupSendCapture(srv, addr)
-
-	ue := makeConnectedUEWithBearer(srv, addr)
-	plmn, _ := ies.EncodePLMN("001", "01")
-	tai := &emm.TAI{TAC: 1}
-	copy(tai.PLMN[:], plmn)
-	ue.Lock()
-	ue.TAI = tai
-	ue.Unlock()
-	mmeID := ue.MMEUES1APID
-
-	ieList := buildPathSwitchIEList(mmeID, 300, 5, 0x99887766, net.ParseIP("198.51.100.23").To4())
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest}, ieList)
-
-	var ackPDU []byte
-	select {
-	case ackPDU = <-ch:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("no Ack PDU received after successful Path Switch")
-	}
-	p, err := pdu.Decode(ackPDU)
-	if err != nil {
-		t.Fatalf("PDU decode error: %v", err)
-	}
-	gotIEs, err := pdu.DecodeIEContainer(p.Value)
-	if err != nil {
-		t.Fatalf("DecodeIEContainer: %v", err)
-	}
-	for _, ie := range gotIEs {
-		if ie.ID == pdu.IEHandoverRestrictionList {
-			t.Fatal("Path Switch Ack unexpectedly includes Handover Restriction List IE")
+	f := newX2TransactionFixture(t)
+	for _, field := range finishX2ForTest(t, f, 300) {
+		if field.ID == pdu.IEHandoverRestrictionList {
+			t.Fatal("unrestricted subscriber received a handover restriction")
 		}
 	}
 }
@@ -443,183 +340,84 @@ func TestPathSwitch_S11Failure(t *testing.T) {
 }
 
 func TestPathSwitchInFlightFencesReplacementAndManagerRemoval(t *testing.T) {
-	mock := newMBRMock(nil)
-	mock.entered = make(chan struct{})
-	mock.release = make(chan struct{})
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.120:36412"
-	ch := setupSendCapture(srv, addr)
-	ue := makeConnectedUEWithBearer(srv, addr)
-	ue.Lock()
-	ue.S1BindingState = uecontext.S1BindingActive
-	ue.S1BindingGeneration = 9
-	mmeID := ue.MMEUES1APID
-	ue.Unlock()
-	var pathLease *uecontext.LifetimeLease
-	srv.afterPathSwitchReserved = func(_ *uecontext.Context, lease *uecontext.LifetimeLease) {
-		pathLease = lease
-	}
-
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest},
-		buildPathSwitchIEList(mmeID, 444, 5, 0x55443322, net.ParseIP("198.51.100.31")))
-	select {
-	case <-mock.entered:
-	case <-time.After(time.Second):
-		t.Fatal("Path Switch MBR did not enter blocking S11 client")
-	}
-
-	temp := srv.ueManager.Allocate()
+	f := newX2TransactionFixture(t)
+	reqs := f.begin(t, f.target, 12, 444, 8128)
+	temp := f.srv.ueManager.Allocate()
 	temp.Lock()
-	temp.ENBGlobalID = addr
-	temp.ENBS1APID = 445
+	temp.ENBGlobalID, temp.S1AssociationEpoch, temp.ENBS1APID = f.source, 11, 445
 	temp.Unlock()
-	reserved, duplicate, reserveErr := srv.reserveS1Replacement(s1ReplacementReservation{
-		Procedure: s1ReplacementServiceRequest, UE: ue, TempUE: temp, NASPDU: []byte{1},
-		Authentication: replacementAuthenticationSnapshotForTest(ue),
-	}, srv.log)
-	if reserveErr == nil || reserved || duplicate {
-		t.Fatalf("replacement crossed in-flight Path Switch: reserved=%v duplicate=%v err=%v", reserved, duplicate, reserveErr)
+	defer f.srv.ueManager.Remove(temp)
+	reserved, duplicate, err := f.srv.reserveS1Replacement(s1ReplacementReservation{
+		Procedure: s1ReplacementServiceRequest, UE: f.ue, TempUE: temp, NASPDU: []byte{1},
+		Authentication: replacementAuthenticationSnapshotForTest(f.ue),
+	}, f.srv.log)
+	if err == nil || reserved || duplicate {
+		t.Fatalf("replacement crossed X2: %v %v %v", reserved, duplicate, err)
 	}
-	if pathLease == nil {
-		t.Fatal("Path Switch did not expose its deterministic lifetime owner")
+
+	// A cancellable observer tells us exactly when removal starts. Admitted
+	// SGW operations keep their lifetime until both responses arrive.
+	observer, ok := f.srv.ueManager.AcquireLifetime(f.ue)
+	if !ok {
+		t.Fatal("could not observe UE lifetime")
 	}
-	removeDone := make(chan bool, 1)
-	go func() { removeDone <- srv.ueManager.Remove(ue) }()
+	removed := make(chan bool, 1)
+	go func() { removed <- f.srv.ueManager.Remove(f.ue) }()
+	mustReceiveReplacementTest(t, observer.Done(), "manager removal admission")
+	observer.Release()
+	f.complete(reqs[0], x2MBRResponse(reqs[0]), nil)
 	select {
-	case <-pathLease.Done():
-	case <-time.After(time.Second):
-		t.Fatal("Manager.Remove did not cancel the in-flight Path Switch lease")
-	}
-	select {
-	case <-removeDone:
-		t.Fatal("Manager.Remove returned while the cancelled Path Switch still owned its lease")
+	case <-removed:
+		t.Fatal("removal overtook an admitted SGW transaction")
 	default:
 	}
-	close(mock.release)
-	select {
-	case removed := <-removeDone:
-		if !removed {
-			t.Fatal("Manager.Remove lost primary ownership")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Manager.Remove did not finish after Path Switch callback observed cancellation")
+	if len(f.targetWriter.writes) != 0 {
+		t.Fatal("acknowledged before both sessions completed")
 	}
-	select {
-	case raw := <-ch:
-		t.Fatalf("cancelled Path Switch emitted late S1 outcome: %x", raw)
-	default:
+	f.complete(reqs[1], x2MBRResponse(reqs[1]), nil)
+	requireX2Outcome(t, f.targetWriter, pdu.PDUTypeSuccessfulOutcome)
+	if !mustReceiveReplacementTest(t, removed, "manager removal") {
+		t.Fatal("manager did not retire the UE")
 	}
-	if _, ok := srv.ueManager.GetByMMEID(mmeID); ok {
-		t.Fatal("cancelled Path Switch resurrected removed UE")
+	for _, req := range reqs {
+		f.complete(req, x2MBRResponse(req), nil)
 	}
-	srv.ueManager.Remove(temp)
+	if _, ok := f.srv.ueManager.GetByMMEID(f.ue.MMEUES1APID); ok || len(f.targetWriter.writes) != 0 || pendingProcedureOwnerCount(f.srv) != 0 {
+		t.Fatal("retired UE was republished, a duplicate outcome was sent, or session owners leaked")
+	}
 }
 
 func TestPathSwitch_MultiBearerSuccess(t *testing.T) {
-	mock := newMBRMock(nil)
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.119:36412"
-	ch := setupSendCapture(srv, addr)
-
-	ue := makeConnectedUEWithBearer(srv, addr)
-	mmeID := ue.MMEUES1APID
-
-	ue.Lock()
-	ue.PDNs["internet"] = &uecontext.PDNContext{
-		APN:             "internet",
-		DefaultEBI:      ue.DefaultEBI,
-		SGWU_TEID:       ue.SGWU_TEID,
-		SGWU_IP:         append(net.IP(nil), ue.SGWU_IP...),
-		ERABEstablished: true,
-	}
-	ue.DedicatedBearers[6] = &uecontext.DedicatedBearerContext{
-		AssignedEBI:     6,
-		LinkedEBI:       ue.DefaultEBI,
-		SGWS1UTEID:      0x44556677,
-		SGWS1UIP:        net.ParseIP("198.51.100.161").To4(),
-		ERABEstablished: true,
-	}
-	ue.Unlock()
-
-	defaultBearer := pathSwitchBearer{EBI: 5, TEID: 0x01020304, IP: net.ParseIP("198.51.100.41").To4()}
-	dedicatedBearer := pathSwitchBearer{EBI: 6, TEID: 0x05060708, IP: net.ParseIP("198.51.100.43").To4()}
-	ieList := buildPathSwitchIEListMulti(mmeID, 600, defaultBearer, dedicatedBearer)
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest}, ieList)
-
-	select {
-	case raw := <-ch:
-		if len(raw) < 4 || raw[0] != 0x20 {
-			t.Fatalf("expected SuccessfulOutcome PDU, got %02X", raw[0])
+	f := newX2TransactionFixture(t)
+	finishX2ForTest(t, f, 600)
+	f.ue.Lock()
+	defer f.ue.Unlock()
+	for apn, want := range map[string]uint32{"internet": 0x11223305, "ims": 0x11223306} {
+		pdn := f.ue.PDNs[apn]
+		if pdn == nil || pdn.ENBU_TEID != want || !pdn.ENBU_IP.Equal(net.ParseIP("198.51.100.163")) || !pdn.ERABEstablished {
+			t.Fatalf("wrong committed default bearer for %s: %+v", apn, pdn)
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("no Ack PDU received after multi-bearer Path Switch")
 	}
-
-	if len(mock.reqs) != 1 {
-		t.Fatalf("expected one MBR, got %d", len(mock.reqs))
-	}
-	if len(mock.reqs[0].Bearers) != 2 {
-		t.Fatalf("expected two bearer updates, got %d", len(mock.reqs[0].Bearers))
-	}
-	if mock.reqs[0].Bearers[0].EBI != 5 || mock.reqs[0].Bearers[1].EBI != 6 {
-		t.Fatalf("unexpected bearer EBIs: %+v", mock.reqs[0].Bearers)
-	}
-
-	ue.Lock()
-	defer ue.Unlock()
-	if ue.ENBU_TEID != defaultBearer.TEID || !ue.ENBU_IP.Equal(defaultBearer.IP) {
-		t.Fatalf("default bearer root state not updated: teid=%#x ip=%v", ue.ENBU_TEID, ue.ENBU_IP)
-	}
-	if pdn := ue.PDNs["internet"]; pdn == nil || pdn.ENBU_TEID != defaultBearer.TEID || !pdn.ENBU_IP.Equal(defaultBearer.IP) {
-		t.Fatalf("pdn bearer state not updated: %+v", pdn)
-	}
-	if bearer := ue.DedicatedBearers[6]; bearer == nil || bearer.ENBS1UTEID != dedicatedBearer.TEID || !bearer.ENBS1UIP.Equal(dedicatedBearer.IP) {
-		t.Fatalf("dedicated bearer state not updated: %+v", bearer)
+	dedicated := f.ue.DedicatedBearers[7]
+	if dedicated == nil || dedicated.LinkedEBI != 6 || dedicated.ENBS1UTEID != 0x11223307 || !dedicated.ENBS1UIP.Equal(net.ParseIP("198.51.100.163")) || !dedicated.ERABEstablished {
+		t.Fatalf("wrong committed dedicated bearer: %+v", dedicated)
 	}
 }
 
 func TestPathSwitch_NH_Advanced(t *testing.T) {
-	mock := newMBRMock(nil)
-	srv := newPathSwitchTestServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
-	const addr = "198.51.100.118:36412"
-	setupSendCapture(srv, addr)
-
-	ue := makeConnectedUEWithBearer(srv, addr)
-	mmeID := ue.MMEUES1APID
-
-	ue.Lock()
-	origNH := append([]byte(nil), ue.NH...)
-	origNCC := ue.NCC
-	ue.Unlock()
-
-	ieList := buildPathSwitchIEList(mmeID, 500, 5, 0xAABBCCDD, net.ParseIP("198.51.100.35"))
-	srv.handlePathSwitchRequest(addr, &pdu.PDU{ProcedureCode: pdu.ProcPathSwitchRequest}, ieList)
-
-	// Wait for the goroutine to complete (Ack gets sent).
-	time.Sleep(300 * time.Millisecond)
-
-	ue.Lock()
-	newNH := ue.NH
-	newNCC := ue.NCC
-	kasme := ue.KASME
-	ue.Unlock()
-
-	// NCC must have incremented mod 8.
-	wantNCC := (origNCC + 1) % 8
-	if newNCC != wantNCC {
-		t.Errorf("NCC: got %d, want %d", newNCC, wantNCC)
-	}
-
-	// NH must have changed (derived from orig NH).
-	expectedNextNH, err := security.DeriveNH(kasme, origNH)
+	f := newX2TransactionFixture(t)
+	f.ue.Lock()
+	f.ue.NCC = 7
+	expected, err := security.DeriveNH(f.ue.KASME, f.ue.NH)
+	f.ue.Unlock()
 	if err != nil {
-		t.Fatalf("DeriveNH failed: %v", err)
+		t.Fatal(err)
 	}
-	if !bytes.Equal(newNH, expectedNextNH) {
-		t.Errorf("NH not correctly advanced after path switch")
+	finishX2ForTest(t, f, 500)
+	f.ue.Lock()
+	defer f.ue.Unlock()
+	if f.ue.NCC != 0 || !bytes.Equal(f.ue.NH, expected) {
+		t.Fatal("confirmed Path Switch did not advance NH and wrap NCC")
 	}
 }
 

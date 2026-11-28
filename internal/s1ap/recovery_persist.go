@@ -37,6 +37,12 @@ type recoveryPDNSnapshot struct {
 	LocalS11TEID            uint32 `json:"mme_s11_teid"`
 	SGWS11TEID              uint32 `json:"sgw_s11_teid"`
 	SGWS11IP                string `json:"sgw_s11_ip"`
+	ConfirmedPGWControl     string `json:"confirmed_pgw_control,omitempty"`
+	ConfirmedPGWTEID        uint32 `json:"confirmed_pgw_teid,omitempty"`
+	ConfirmedPGWUser        string `json:"confirmed_pgw_user,omitempty"`
+	ConfirmedPGWUserTEID    uint32 `json:"confirmed_pgw_user_teid,omitempty"`
+	APNRestriction          *uint8 `json:"apn_restriction,omitempty"`
+	SelectionMode           *uint8 `json:"selection_mode,omitempty"`
 	QCI                     uint8  `json:"qci,omitempty"`
 	APNAMBRDown             uint32 `json:"apn_ambr_down,omitempty"`
 	APNAMBRUp               uint32 `json:"apn_ambr_up,omitempty"`
@@ -199,7 +205,13 @@ func (s *Server) buildRecoveryRecordsLocked(ue *uecontext.Context, recoveryState
 				SubscribedPDNTypePolicy: pdn.SubscribedPDNTypePolicy, NetworkPDNType: pdn.NetworkPDNType,
 				UEIPv4: ipString(pdn.UEIPv4), UEIPv6: ipString(pdn.UEIPv6), IPv6PrefixLength: pdn.IPv6PrefixLength,
 				DefaultEBI: pdn.DefaultEBI, LocalS11TEID: pdn.LocalS11TEID, SGWS11TEID: pdn.SGWC_TEID,
+				ConfirmedPGWControl: ipString(pdn.ConfirmedPGWControl), ConfirmedPGWTEID: pdn.ConfirmedPGWTEID,
+				ConfirmedPGWUser: ipString(pdn.ConfirmedPGWUser), ConfirmedPGWUserTEID: pdn.ConfirmedPGWUserTEID,
+				APNRestriction: pdn.APNRestriction, SelectionMode: pdn.SelectionMode,
 				SGWS11IP: ipString(pdn.SGWC_IP), QCI: pdn.QCI, APNAMBRDown: pdn.APNAMBRDown, APNAMBRUp: pdn.APNAMBRUp,
+			}
+			if pdn.APN == sess.APN && pdn.ConfirmedPGWTEID != 0 && pdn.ConfirmedPGWControl.IsGlobalUnicast() {
+				sess.PGWIP, sess.PGWTEID = snapshot.ConfirmedPGWControl, snapshot.ConfirmedPGWTEID
 			}
 			if snapshot.SGWS11IP == "" {
 				snapshot.SGWS11IP = hostOnly(pdn.SGWAddress)

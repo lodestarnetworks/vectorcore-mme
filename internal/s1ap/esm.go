@@ -929,6 +929,7 @@ func (s *Server) handlePendingPDNCSRResult(ue *uecontext.Context, resp *gtpv2.Cr
 		}
 	}
 	pdn.DefaultEBI = resp.EBI
+	recordPDNGatewayEndpoints(pdn, resp)
 	pdn.SGWC_TEID = resp.SGWC_TEID
 	pdn.SGWC_IP = append(net.IP(nil), resp.SGWC_IP...)
 	pdn.SGWU_TEID = resp.SGWU_TEID

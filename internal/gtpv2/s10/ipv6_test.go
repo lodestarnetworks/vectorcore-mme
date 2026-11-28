@@ -12,7 +12,9 @@ import (
 func TestContextResponsePreservesPDNAddressFamilies(t *testing.T) {
 	for _, pdnType := range []uint8{gtpv2.PDNTypeIPv4, gtpv2.PDNTypeIPv6, gtpv2.PDNTypeIPv4v6} {
 		t.Run(map[uint8]string{1: "IPv4", 2: "IPv6", 3: "IPv4v6"}[pdnType], func(t *testing.T) {
-			pdn := gtpv2.PDNParams{PDNType: pdnType, EBI: 5, APN: "internet"}
+			pdn := transferTestPDN()
+			pdn.PDNType = pdnType
+			pdn.UEIPv4 = nil
 			if pdnType != gtpv2.PDNTypeIPv6 {
 				pdn.UEIPv4 = net.ParseIP("198.51.100.170").To4()
 			}
@@ -20,10 +22,13 @@ func TestContextResponsePreservesPDNAddressFamilies(t *testing.T) {
 				pdn.UEIPv6 = net.ParseIP("2001:db8:abcd:1::1234")
 				pdn.IPv6PrefixLength = 64
 			}
-			wire := EncodeContextResponse(&ContextResponse{
+			wire, encErr := EncodeContextResponse(&ContextResponse{
 				Cause: gtpv2.CauseRequestAccepted, IMSI: "001010000000091",
 				MMContext: gtpv2.MMContextParams{KASME: make([]byte, 32)}, PDNConnection: pdn,
 			}, 99, 0x1234)
+			if encErr != nil {
+				t.Fatal(encErr)
+			}
 			msg, err := gtpv2.Decode(wire)
 			if err != nil {
 				t.Fatal(err)

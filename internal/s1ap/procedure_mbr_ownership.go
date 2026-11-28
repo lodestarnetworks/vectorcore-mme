@@ -7,14 +7,11 @@ import (
 	"net"
 	"strings"
 
-	"go.uber.org/zap"
-
 	"github.com/vectorcore/mme/internal/gtpv2"
 	"github.com/vectorcore/mme/internal/metrics"
 	"github.com/vectorcore/mme/internal/models"
 	"github.com/vectorcore/mme/internal/nas/emm"
 	"github.com/vectorcore/mme/internal/nas/security"
-	"github.com/vectorcore/mme/internal/s1ap/ies"
 	"github.com/vectorcore/mme/internal/uecontext"
 )
 
@@ -24,7 +21,6 @@ type procedureModifyBearerKind uint8
 
 const (
 	procedureModifyBearerPathSwitch procedureModifyBearerKind = iota + 1
-	procedureModifyBearerHandover
 	procedureModifyBearerInterMMETAU
 )
 
@@ -47,15 +43,13 @@ type pendingProcedureModifyBearer struct {
 
 	OldRemote string
 	OldENBID  uint32
+	// Previous MME transaction for an idle Context transfer.
+	OldMMEPeer string
+	OldMMETEID uint32
 
 	TargetRemote string
 	TargetENBID  uint32
 	PathBearers  []pathSwitchBearer
-
-	HOSourceRemote string
-	HOSourceENBID  uint32
-	HOTargetTEID   uint32
-	HOTargetIP     net.IP
 }
 
 type procedureModifyBearerOutcome struct {
@@ -138,43 +132,7 @@ func (s *Server) publishPathSwitchMBR(ue *uecontext.Context, remote string, enbI
 	return owner, req, nil
 }
 
-func (s *Server) publishHandoverMBR(ue *uecontext.Context, targetRemote string, targetENBID uint32) (*pendingProcedureModifyBearer, *gtpv2.ModifyBearerRequest, error) {
-	s.s1ReplacementMu.Lock()
-	defer s.s1ReplacementMu.Unlock()
-	ue.Lock()
-	defer ue.Unlock()
-	if s.s1Replacements[ue] != nil || s.hasPendingProcedureModifyBearerLocked(ue) || s.hasPendingAccessModifyBearerLocked(ue) {
-		return nil, nil, fmt.Errorf("another S1 access owner is active")
-	}
-	if ue.HOState != uecontext.HOStateExecuting || ue.HOTargetENBAddr != targetRemote || ue.HOTargetENBUEID != targetENBID ||
-		ue.SGWAddress == "" || ue.SGWC_TEID == 0 || ue.HOTargetENBU_TEID == 0 || len(ue.HOTargetENBU_IP) == 0 {
-		return nil, nil, fmt.Errorf("handover owner state changed")
-	}
-	mmeTEID := mmeS11TEIDForOwnerLocked(ue, ue.SGWAddress, ue.SGWC_TEID)
-	if mmeTEID == 0 {
-		return nil, nil, fmt.Errorf("handover requires expected MME S11 TEID")
-	}
-	bearer := gtpv2.ModifyBearer{EBI: ue.DefaultEBI, ENBU_TEID: ue.HOTargetENBU_TEID, ENBU_IP: append(net.IP(nil), ue.HOTargetENBU_IP...)}
-	owner := &pendingProcedureModifyBearer{
-		Kind: procedureModifyBearerHandover, UE: ue, MMEUEID: ue.MMEUES1APID,
-		BindingGeneration: ue.S1BindingGeneration, SGWAddress: ue.SGWAddress,
-		SGWCTEID: ue.SGWC_TEID, MMES11TEID: mmeTEID, Bearers: []gtpv2.ModifyBearer{bearer},
-		OldRemote: ue.ENBGlobalID, OldENBID: ue.ENBS1APID,
-		TargetRemote: targetRemote, TargetENBID: targetENBID,
-		HOSourceRemote: ue.HOSrcENBAddr, HOSourceENBID: ue.HOSrcENBS1APID,
-		HOTargetTEID: ue.HOTargetENBU_TEID, HOTargetIP: append(net.IP(nil), ue.HOTargetENBU_IP...),
-	}
-	owner.CorrelationID = s.nextProcedureMBRCorrelationLocked(owner.Kind, ue)
-	req := &gtpv2.ModifyBearerRequest{
-		SGWAddress: owner.SGWAddress, SGWC_TEID: owner.SGWCTEID,
-		Bearers: cloneModifyBearers(owner.Bearers), RATType: gtpv2.RATTypeEUTRAN,
-		CorrelationID: owner.CorrelationID, ExpectedMMES11TEID: owner.MMES11TEID,
-	}
-	s.pendingProcedureMBRs.Store(owner.CorrelationID, owner)
-	return owner, req, nil
-}
-
-func (s *Server) publishInterMMETAUMBR(ue *uecontext.Context, localTEID uint32) (*pendingProcedureModifyBearer, *gtpv2.ModifyBearerRequest, error) {
+func (s *Server) publishInterMMETAUMBR(ue *uecontext.Context, localTEID uint32, oldPeer string, oldTEID uint32) (*pendingProcedureModifyBearer, *gtpv2.ModifyBearerRequest, error) {
 	s.s1ReplacementMu.Lock()
 	defer s.s1ReplacementMu.Unlock()
 	ue.Lock()
@@ -186,22 +144,22 @@ func (s *Server) publishInterMMETAUMBR(ue *uecontext.Context, localTEID uint32) 
 	if sgwAddress == "" && len(ue.SGWC_IP) != 0 {
 		sgwAddress = net.JoinHostPort(ue.SGWC_IP.String(), "2123")
 	}
-	if localTEID == 0 || sgwAddress == "" || ue.SGWC_TEID == 0 || ue.DefaultEBI == 0 || ue.ENBU_TEID == 0 || len(ue.ENBU_IP) == 0 {
+	if localTEID == 0 || sgwAddress == "" || ue.SGWC_TEID == 0 || ue.DefaultEBI < 5 || ue.DefaultEBI > 15 ||
+		oldPeer == "" || oldTEID == 0 || oldPeer != ue.S10OldMMEAddr || oldTEID != ue.S10OldMMETEID ||
+		ue.EMMState != emm.StateTrackingAreaUpdating || !hasActiveS1BindingLocked(ue) || ue.LocalS11TEID != 0 {
 		return nil, nil, fmt.Errorf("inter-MME TAU MBR owner is incomplete")
 	}
 	ue.SGWAddress = sgwAddress
-	ue.LocalS11TEID = localTEID
-	bearer := gtpv2.ModifyBearer{EBI: ue.DefaultEBI, ENBU_TEID: ue.ENBU_TEID, ENBU_IP: append(net.IP(nil), ue.ENBU_IP...)}
 	owner := &pendingProcedureModifyBearer{
 		Kind: procedureModifyBearerInterMMETAU, UE: ue, MMEUEID: ue.MMEUES1APID,
 		BindingGeneration: ue.S1BindingGeneration, SGWAddress: sgwAddress,
-		SGWCTEID: ue.SGWC_TEID, MMES11TEID: localTEID, Bearers: []gtpv2.ModifyBearer{bearer},
+		SGWCTEID: ue.SGWC_TEID, MMES11TEID: localTEID, OldMMEPeer: oldPeer, OldMMETEID: oldTEID,
 		OldRemote: ue.ENBGlobalID, OldENBID: ue.ENBS1APID,
 	}
 	owner.CorrelationID = s.nextProcedureMBRCorrelationLocked(owner.Kind, ue)
 	req := &gtpv2.ModifyBearerRequest{
 		SGWAddress: owner.SGWAddress, SGWC_TEID: owner.SGWCTEID,
-		Bearers: cloneModifyBearers(owner.Bearers), RATType: gtpv2.RATTypeEUTRAN,
+		IdleMMERelocation: true, RATType: gtpv2.RATTypeEUTRAN,
 		MMEC_TEID: localTEID, MMEC_IP: net.IP(s.s11LocalIP),
 		CorrelationID: owner.CorrelationID, ExpectedMMES11TEID: owner.MMES11TEID,
 	}
@@ -286,13 +244,11 @@ func (s *Server) handlePendingProcedureModifyBearerResult(mmeUEID uint32, correl
 		switch owner.Kind {
 		case procedureModifyBearerPathSwitch:
 			exact = ue.ENBGlobalID == owner.OldRemote && ue.ENBS1APID == owner.OldENBID
-		case procedureModifyBearerHandover:
-			exact = ue.HOState == uecontext.HOStateExecuting && ue.HOTargetENBAddr == owner.TargetRemote &&
-				ue.HOTargetENBUEID == owner.TargetENBID && ue.HOSrcENBAddr == owner.HOSourceRemote &&
-				ue.HOSrcENBS1APID == owner.HOSourceENBID && ue.HOTargetENBU_TEID == owner.HOTargetTEID &&
-				ue.HOTargetENBU_IP.Equal(owner.HOTargetIP)
 		case procedureModifyBearerInterMMETAU:
-			exact = ue.LocalS11TEID == owner.MMES11TEID && ue.SGWAddress == owner.SGWAddress && ue.SGWC_TEID == owner.SGWCTEID
+			exact = hasActiveS1BindingLocked(ue) && ue.LocalS11TEID == 0 && ue.SGWAddress == owner.SGWAddress && ue.SGWC_TEID == owner.SGWCTEID &&
+				ue.S10OldMMEAddr == owner.OldMMEPeer && ue.S10OldMMETEID == owner.OldMMETEID &&
+				ue.ENBGlobalID == owner.OldRemote && ue.ENBS1APID == owner.OldENBID &&
+				ue.EMMState == emm.StateTrackingAreaUpdating
 		default:
 			exact = false
 		}
@@ -304,6 +260,9 @@ func (s *Server) handlePendingProcedureModifyBearerResult(mmeUEID uint32, correl
 		return true
 	}
 
+	if owner.Kind == procedureModifyBearerInterMMETAU && accepted {
+		ue.LocalS11TEID = owner.MMES11TEID
+	}
 	var ackNH []byte
 	var ackNCC uint8
 	var accessRestriction = ue.AccessRestrictionData
@@ -324,31 +283,7 @@ func (s *Server) handlePendingProcedureModifyBearerResult(mmeUEID uint32, correl
 		}
 		ackNH, ackNCC = currentNH, currentNCC
 	}
-	if owner.Kind == procedureModifyBearerHandover {
-		// The Handover Notify proves the UE reached the target. Preserve the
-		// established behavior on an exact S11 terminal result, while keeping the
-		// S11 retransmit owner visible until that result is final.
-		ue.ENBS1APID = owner.TargetENBID
-		ue.ENBGlobalID = owner.TargetRemote
-		ue.ENBU_TEID = owner.HOTargetTEID
-		ue.ENBU_IP = append(net.IP(nil), owner.HOTargetIP...)
-		ue.HOState = uecontext.HOStateNone
-		ue.HOSrcENBAddr = ""
-		ue.HOSrcENBS1APID = 0
-		ue.HOTargetENBAddr = ""
-		ue.HOTargetENBUEID = 0
-		ue.HOTargetENBU_TEID = 0
-		ue.HOTargetENBU_IP = nil
-		ue.HOSrcToTgtContainer = nil
-		ue.SetECMState(emm.ECMConnected)
-		ue.S1BindingGeneration++
-		if len(ue.NH) == 32 {
-			if nextNH, err := security.DeriveNH(ue.KASME, ue.NH); err == nil {
-				ue.NH = nextNH
-				ue.NCC = (ue.NCC + 1) % 8
-			}
-		}
-	}
+
 	ue.Unlock()
 	s.s1ReplacementMu.Unlock()
 
@@ -363,20 +298,8 @@ func (s *Server) handlePendingProcedureModifyBearerResult(mmeUEID uint32, correl
 		secCtxValue := encodeSecurityContextIE(ackNH, ackNCC)
 		s.sendPathSwitchAck(owner.TargetRemote, owner.MMEUEID, owner.TargetENBID, secCtxValue, accessRestriction, servingTAI)
 		s.persistUERecoverySnapshot(ue, models.RecoveryStateActiveSnapshot, "ESTABLISHED")
-	case procedureModifyBearerHandover:
-		if !accepted {
-			metrics.HandoverTotal.WithLabelValues("execution", "s11_error").Inc()
-		}
-		metrics.HandoverTotal.WithLabelValues("execution", "success").Inc()
-		s.sendUEContextReleaseCommandCause(owner.HOSourceRemote, owner.MMEUEID, owner.HOSourceENBID,
-			ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkSuccessfulHandover)
-		s.persistUERecoverySnapshot(ue, models.RecoveryStateActiveSnapshot, "ESTABLISHED")
 	case procedureModifyBearerInterMMETAU:
-		if !accepted {
-			metrics.InterMMETAUTotal.WithLabelValues("s11_error").Inc()
-			s.log.Warn("s10: exact inter-MME TAU Modify Bearer failed",
-				zap.Uint32("mme_ue_id", owner.MMEUEID), zap.String("correlation_id", correlationID), zap.Error(callbackErr))
-		}
+		s.finishInterMMEGatewayResult(owner, accepted, callbackErr)
 	}
 	return true
 }

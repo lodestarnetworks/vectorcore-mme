@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/vectorcore/mme/internal/gtpv2"
-	s10pkg "github.com/vectorcore/mme/internal/gtpv2/s10"
 )
 
 func TestS10ContextExportRetainsDualStackAllocation(t *testing.T) {
@@ -18,10 +17,10 @@ func TestS10ContextExportRetainsDualStackAllocation(t *testing.T) {
 	ue.UEIPv4 = net.ParseIP("198.51.100.170").To4()
 	ue.UEIPv6 = net.ParseIP("2001:db8:abcd:1::1234")
 	ue.IPv6PrefixLength = 64
+	pdn := ue.PDNs[ue.APN]
+	pdn.NetworkPDNType, pdn.UEIPv4, pdn.UEIPv6, pdn.IPv6PrefixLength = ue.NetworkPDNType, ue.UEIPv4, ue.UEIPv6, ue.IPv6PrefixLength
 	ue.Unlock()
-	resp, _, ok := srv.HandleContextRequest("192.0.2.38:2124", &s10pkg.ContextRequest{
-		SenderFTEID: gtpv2.FTEID{TEID: 42, IP: net.ParseIP("192.0.2.38")}, RawTAURequest: buildPlainTAURawPDU(guti),
-	})
+	resp, _, ok := srv.prepareContextExport("192.0.2.38:2124", protectedS10Request(t, ue, guti, 1))
 	if !ok || resp.PDNConnection.PDNType != gtpv2.PDNTypeIPv4v6 ||
 		!resp.PDNConnection.UEIPv6.Equal(net.ParseIP("2001:db8:abcd:1::1234")) || resp.PDNConnection.IPv6PrefixLength != 64 {
 		t.Fatalf("S10 exported incorrect dual-stack allocation: %+v", resp)
@@ -89,14 +88,20 @@ func TestS10RejectsIPv6IMSExport(t *testing.T) {
 		t.Run(recoveryPDNTypeName(pdnType, nil, nil), func(t *testing.T) {
 			srv, ue, guti := buildOldMMEServer()
 			ue.Lock()
+			pdn := ue.PDNs[ue.APN]
+			delete(ue.PDNs, ue.APN)
 			ue.APN = "ims"
+			pdn.APN, pdn.QCI = ue.APN, 5
+			ue.PDNs[ue.APN] = pdn
 			ue.NetworkPDNType = pdnType
 			ue.UEIPv6 = net.ParseIP("2001:db8::1234")
 			ue.IPv6PrefixLength = 64
+			if pdnType == gtpv2.PDNTypeIPv6 {
+				ue.UEIPv4 = nil
+			}
+			pdn.NetworkPDNType, pdn.UEIPv4, pdn.UEIPv6, pdn.IPv6PrefixLength = pdnType, ue.UEIPv4, ue.UEIPv6, ue.IPv6PrefixLength
 			ue.Unlock()
-			resp, _, ok := srv.HandleContextRequest("192.0.2.38:2124", &s10pkg.ContextRequest{
-				SenderFTEID: gtpv2.FTEID{TEID: 42, IP: net.ParseIP("192.0.2.38")}, RawTAURequest: buildPlainTAURawPDU(guti),
-			})
+			resp, _, ok := srv.prepareContextExport("192.0.2.38:2124", protectedS10Request(t, ue, guti, 1))
 			if ok || resp.Cause != gtpv2.CauseContextNotFound || len(resp.PDNConnection.UEIPv6) != 0 {
 				t.Fatalf("IPv6 IMS export accepted: %+v", resp)
 			}

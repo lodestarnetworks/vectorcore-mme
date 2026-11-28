@@ -22,17 +22,20 @@ import (
 )
 
 type x2PathSwitchRequest struct {
-	MMEID, ENBID uint32
-	Bearers      []pathSwitchBearer
-	TAI          ies.TAI
-	ECGI         ies.ECGI
-	Capabilities []byte
+	MMEID, ENBID           uint32
+	Bearers                []pathSwitchBearer
+	TAI                    ies.TAI
+	ECGI                   ies.ECGI
+	Capabilities           []byte
+	ExpectedTargetGlobalID string
 }
 
 // The transaction is guarded by s1ReplacementMu -> UE. Each session remains
 // visible in pendingProcedureMBRs until its exact S11 callback is terminal.
 // No independent timeout may erase an owner while S11 is still retransmitting.
 type x2PathSwitchTransaction struct {
+	S1Handover                    bool
+	ReleaseHandoverTarget         func()
 	StartedAt                     time.Time
 	UE                            *uecontext.Context
 	Lifetime                      *uecontext.LifetimeLease
@@ -120,7 +123,7 @@ func (s *Server) validateX2Target(remote string, epoch uint64, req x2PathSwitchR
 	}
 	enb.mu.Lock()
 	defer enb.mu.Unlock()
-	if !enb.SetupComplete || enb.AssociationEpoch != epoch {
+	if !enb.SetupComplete || enb.AssociationEpoch != epoch || (req.ExpectedTargetGlobalID != "" && enb.GlobalENBID.Serialise() != req.ExpectedTargetGlobalID) {
 		return fmt.Errorf("target setup/epoch mismatch")
 	}
 	cellENB := req.ECGI.ECGI >> 8
@@ -204,6 +207,10 @@ func buildX2PathSwitchGroupsLocked(ue *uecontext.Context, requested []pathSwitch
 }
 
 func (s *Server) reserveX2PathSwitch(ue *uecontext.Context, lifetime *uecontext.LifetimeLease, remote string, epoch uint64, req x2PathSwitchRequest) (*x2PathSwitchTransaction, []x2PathSwitchDispatch, error) {
+	return s.reserveMobilityPathSwitch(ue, lifetime, remote, epoch, req, 0)
+}
+
+func (s *Server) reserveMobilityPathSwitch(ue *uecontext.Context, lifetime *uecontext.LifetimeLease, remote string, epoch uint64, req x2PathSwitchRequest, hoGeneration uint64) (*x2PathSwitchTransaction, []x2PathSwitchDispatch, error) {
 	if err := s.validateX2Target(remote, epoch, req); err != nil {
 		return nil, nil, err
 	}
@@ -220,14 +227,35 @@ func (s *Server) reserveX2PathSwitch(ue *uecontext.Context, lifetime *uecontext.
 	current, ok := s.ueManager.GetByMMEID(req.MMEID)
 	if !ok || current != ue || !lifetime.Valid() || s.s1Replacements[ue] != nil ||
 		ue.S1PathSwitchPending || ue.S1ResetPending || ue.S1TerminalRemovalPending || ue.S1DisconnectPending ||
-		ue.S1ReleasePending || ue.S1InitialUEOwnerPending || ue.S1AssociationOperations != 0 || ue.S1DDNDispatchOperations != 0 ||
+		ue.S1ReleasePending || ue.S1InitialUEOwnerPending || ue.S1DDNDispatchOperations != 0 ||
 		ue.EMMState != emm.StateRegistered || ue.ECMState != emm.ECMConnected || ue.S1BindingState != uecontext.S1BindingActive ||
 		ue.ENBGlobalID == "" || ue.S1BindingGeneration == ^uint64(0) || ue.S1PathSwitchGeneration == ^uint64(0) ||
 		!s.associationIsCurrent(remote, epoch) || !s.associationIsCurrent(ue.ENBGlobalID, ue.S1AssociationEpoch) {
 		return nil, nil, fmt.Errorf("UE binding is not available for X2 handover")
 	}
-	if stable, why := s.s1ReplacementAccessStableLocked(ue); !stable {
+	if hoGeneration == 0 {
+		if ue.HOState != uecontext.HOStateNone {
+			return nil, nil, fmt.Errorf("another handover is in progress")
+		}
+	} else if ue.HOState != uecontext.HOStateExecuting || ue.HOGeneration != hoGeneration ||
+		ue.HOSrcBindingGeneration != ue.S1BindingGeneration || ue.HOSrcENBAddr != ue.ENBGlobalID || ue.HOSrcAssociationEpoch != ue.S1AssociationEpoch ||
+		ue.HOSrcENBS1APID != ue.ENBS1APID || ue.HOTargetENBAddr != remote || ue.HOTargetAssociationEpoch != epoch || ue.HOTargetENBUEID != req.ENBID {
+		return nil, nil, fmt.Errorf("S1 handover generation or endpoint no longer owns notification")
+	}
+	if ue.S1AssociationOperations != 0 {
+		if hoGeneration != 0 {
+			if ue.S1OperationsDrained == nil {
+				ue.S1OperationsDrained = make(chan struct{})
+			}
+			return nil, nil, handoverCallbacksBusy{drained: ue.S1OperationsDrained}
+		}
+		return nil, nil, fmt.Errorf("UE-associated operation in progress")
+	}
+	if stable, why := s.accessSessionStableLocked(ue); !stable {
 		return nil, nil, fmt.Errorf("access mutation pending: %s", why)
+	}
+	if hoGeneration != 0 && !handoverSessionsUnchangedLocked(ue) {
+		return nil, nil, fmt.Errorf("radio bearer, QoS or gateway ownership changed since S1 preparation")
 	}
 	if len(ue.KASME) != 32 || len(ue.NH) != 32 {
 		return nil, nil, fmt.Errorf("missing AS security context")
@@ -239,12 +267,19 @@ func (s *Server) reserveX2PathSwitch(ue *uecontext.Context, lifetime *uecontext.
 	if !s.ueManager.PromoteLifetimeToOperation(lifetime) {
 		return nil, nil, fmt.Errorf("UE lifetime cancelled")
 	}
+	var releaseTarget func()
+	if hoGeneration != 0 {
+		releaseTarget, ue.HOReleaseTargetReservation = ue.HOReleaseTargetReservation, nil
+		ue.StopTimer("T_HO_EXEC")
+		clearHandoverStateLocked(ue)
+	}
 	ue.S1PathSwitchGeneration++
-	tx := &x2PathSwitchTransaction{StartedAt: time.Now(), UE: ue, Lifetime: lifetime, Request: req,
+	tx := &x2PathSwitchTransaction{S1Handover: hoGeneration != 0, ReleaseHandoverTarget: releaseTarget, StartedAt: time.Now(), UE: ue, Lifetime: lifetime, Request: req,
 		Generation: ue.S1PathSwitchGeneration, BindingGeneration: ue.S1BindingGeneration,
 		SourceRemote: ue.ENBGlobalID, SourceEpoch: ue.S1AssociationEpoch, SourceENBID: ue.ENBS1APID,
 		TargetRemote: remote, TargetEpoch: epoch, Remaining: len(groups)}
 	ue.S1PathSwitchPending = true
+	ue.S1PathSwitchFromS1Handover = tx.S1Handover
 	ue.S1PathSwitchBindingGeneration = ue.S1BindingGeneration
 	ue.S1PathSwitchRemote = remote
 	ue.S1PathSwitchAssociationEpoch = epoch
@@ -299,6 +334,13 @@ func (s *Server) handleX2PathSwitchMBRResult(owner *pendingProcedureModifyBearer
 	tx.UE.Unlock()
 	s.s1ReplacementMu.Unlock()
 	if final {
+		if tx.S1Handover {
+			if tx.ReleaseHandoverTarget != nil {
+				defer tx.ReleaseHandoverTarget()
+			}
+			s.completeS1HandoverPath(tx)
+			return
+		}
 		s.completeX2PathSwitch(tx)
 	}
 }
@@ -392,7 +434,11 @@ func (s *Server) finishX2PathSwitch(tx *x2PathSwitchTransaction) {
 // Every MBR has reached a terminal S11 result before this path runs. Therefore
 // releasing all access tunnels cannot be overtaken by a late MBR retransmission.
 func (s *Server) failX2PathSwitch(tx *x2PathSwitchTransaction) {
-	metrics.PathSwitchTotal.WithLabelValues("s11_error").Inc()
+	if tx.S1Handover {
+		metrics.HandoverTotal.WithLabelValues("execution", "s11_error").Inc()
+	} else {
+		metrics.PathSwitchTotal.WithLabelValues("s11_error").Inc()
+	}
 	ue := tx.UE
 	s.s1ReplacementMu.Lock()
 	ue.Lock()
@@ -429,7 +475,12 @@ func (s *Server) failX2PathSwitch(tx *x2PathSwitchTransaction) {
 	s.s1ReplacementMu.Unlock()
 	// A stale result must never send an outcome for a later logical S1 owner.
 	if owned {
-		s.sendPathSwitchFailureOnAssociation(tx.TargetRemote, tx.TargetEpoch, tx.Request.MMEID, tx.Request.ENBID)
+		if tx.S1Handover {
+			_ = s.sendUEContextReleaseCommandCauseOnAssociation(tx.TargetRemote, tx.TargetEpoch, tx.Request.MMEID, tx.Request.ENBID, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified)
+			_ = s.sendUEContextReleaseCommandCauseOnAssociation(tx.SourceRemote, tx.SourceEpoch, tx.Request.MMEID, tx.SourceENBID, ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnspecified)
+		} else {
+			s.sendPathSwitchFailureOnAssociation(tx.TargetRemote, tx.TargetEpoch, tx.Request.MMEID, tx.Request.ENBID)
+		}
 	}
 	if recoverAccess {
 		_, _, _, consumed := s.beginDisconnectedAssociationRABR(ue, tx.SourceRemote, tx.SourceEpoch, tx.Lifetime)

@@ -343,6 +343,7 @@ type TAIItem struct {
 }
 
 type S1APConfig struct {
+	S1Handover  bool      `yaml:"s1_handover"` // Intra-MME S1 handover. Defaults to false.
 	BindAddress string    `yaml:"bind_address"`
 	BindPort    int       `yaml:"bind_port"`
 	SCTPStreams int       `yaml:"sctp_streams"`

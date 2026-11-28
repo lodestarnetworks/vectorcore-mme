@@ -128,6 +128,25 @@ func (s *Server) handleUEContextReleaseRequest(remoteAddr string, p *pdu.PDU, ie
 				ies.CauseGroupRadioNetwork, ies.CauseRadioNetworkUnknownPairUES1APID)
 			return
 		}
+		// After target Notify, the gateway transactions own source release.
+		// Both settlement outcomes release this exact source. Starting an
+		// independent RABR here could clear a tunnel just installed at the target.
+		if (ue.S1PathSwitchPending && ue.S1PathSwitchFromS1Handover &&
+			ue.S1PathSwitchBindingGeneration == ue.S1BindingGeneration) ||
+			disconnectOwnerMatchesLocked(ue, remoteAddr, associationEpoch) {
+			ue.Unlock()
+			return
+		}
+		if ue.HOState != uecontext.HOStateNone {
+			// No gateway update has started. Cancel the target allocation and
+			// let the source's ordinary, session-preserving release proceed.
+			state, target, targetEpoch, targetID := ue.HOState, ue.HOTargetENBAddr, ue.HOTargetAssociationEpoch, ue.HOTargetENBUEID
+			ue.StopTimer("T_HO_PREP")
+			ue.StopTimer("T_HO_EXEC")
+			markUnsettledHandoverLocked(ue)
+			clearHandoverStateLocked(ue)
+			defer s.releaseAbortedHandoverTarget(state, target, targetEpoch, mmeUEID, targetID)
+		}
 		emmState := ue.EMMState
 		currentENB := ue.ENBGlobalID
 		imsi := ue.IMSI
@@ -259,6 +278,11 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		}
 	}
 
+	if mmePresent && enbPresent && s.s1HandoverAllowed() && s.consumeHandoverTargetRelease(remoteAddr, associationEpoch, mmeUEID, enbUEID) {
+		log.Debug("s1ap: consumed handover target cleanup or duplicate completion")
+		return
+	}
+
 	ue, releaseOperation, ok := s.beginReleaseCompleteOperation(remoteAddr, p, mmeUEID, mmePresent, enbUEID, enbPresent)
 	if !ok {
 		return
@@ -276,6 +300,16 @@ func (s *Server) handleUEContextReleaseComplete(remoteAddr string, p *pdu.PDU, i
 		zap.String("remote", remoteAddr))
 
 	ue.Lock()
+	currentTuple := ue.ENBGlobalID == remoteAddr && ue.S1AssociationEpoch == associationEpoch && ue.ENBS1APID == enbUEID
+	releasingTuple := ue.S1ReleasePending && ue.S1ReleaseENBAddr == remoteAddr &&
+		ue.S1ReleaseAssociationEpoch == associationEpoch && ue.S1ReleaseENBID == enbUEID
+	if (!currentTuple && !releasingTuple) || (!releasingTuple && !ue.S1TerminalAwaitReleaseComplete &&
+		(ue.HOState != uecontext.HOStateNone || ue.S1PathSwitchFromS1Handover)) {
+		// Mobility can publish the target after this callback's initial tuple
+		// lookup. A completion without a Release Command cannot release it.
+		ue.Unlock()
+		return
+	}
 	emmState := ue.EMMState
 	imsi := ue.IMSI
 	if emmState != emm.StateTrackingAreaUpdating {
@@ -1327,7 +1361,7 @@ func (s *Server) sendUEContextReleaseCommand(enbAddr string, mmeUEID, enbUEID ui
 func (s *Server) sendUEContextReleaseCommandConfirmed(enbAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32, timeout time.Duration) error {
 	return s.sendUEContextReleaseCommandCauseWithSender(enbAddr, mmeUEID, enbUEID, ies.CauseGroupNAS, 0,
 		func(remote string, msg []byte) error {
-			return s.sendToAssociationConfirmed(remote, associationEpoch, msg, timeout)
+			return s.sendToAssociationConfirmedWithFIFOAdmissionAndCommit(remote, associationEpoch, msg, timeout, s.reusedHandoverReleaseAdmission(remote, associationEpoch, mmeUEID, enbUEID), nil)
 		})
 }
 
@@ -1339,7 +1373,7 @@ func (s *Server) sendUEContextReleaseCommandCause(enbAddr string, mmeUEID, enbUE
 func (s *Server) sendUEContextReleaseCommandCauseOnAssociation(enbAddr string, associationEpoch uint64, mmeUEID, enbUEID uint32, group ies.CauseGroup, cause uint8) error {
 	return s.sendUEContextReleaseCommandCauseWithSender(enbAddr, mmeUEID, enbUEID, group, cause,
 		func(remote string, msg []byte) error {
-			return s.sendToAssociationConfirmed(remote, associationEpoch, msg, s1ReplacementSCTPWriteTimeout)
+			return s.sendToAssociationConfirmedWithFIFOAdmissionAndCommit(remote, associationEpoch, msg, s1ReplacementSCTPWriteTimeout, s.reusedHandoverReleaseAdmission(remote, associationEpoch, mmeUEID, enbUEID), nil)
 		})
 }
 

@@ -337,6 +337,12 @@ func (s *Server) failLinkedCreateBearerTransactions(ue *uecontext.Context, linke
 	}
 }
 
+func imsActivationCompleteLocked(pdn *uecontext.PDNContext) bool {
+	return pdn.NASAccepted && !pdn.ActivationTimerActive &&
+		pdn.SGWC_TEID != 0 && pdn.NetworkBearerSessionGeneration != 0 &&
+		pdn.LastSuccessfulS11Procedure == "modify-bearer-response"
+}
+
 // terminateIncompleteIMSActivationForS1Release is used only when S1 access is
 // being released while IMS default activation is incomplete. This MME does not
 // page to continue T3485 delivery after release, so retaining an activation
@@ -357,10 +363,7 @@ func (s *Server) terminateIncompleteIMSActivationForS1Release(ue *uecontext.Cont
 		// itself completed: doing so deletes every healthy IMS PDN when the UE
 		// first becomes ECM-IDLE.  NAS acceptance plus a published S11 owner and
 		// a successful MBR are durable completion evidence across access release.
-		activationComplete := pdn.NASAccepted && !pdn.ActivationTimerActive &&
-			pdn.SGWC_TEID != 0 && pdn.NetworkBearerSessionGeneration != 0 &&
-			pdn.LastSuccessfulS11Procedure == "modify-bearer-response"
-		if !activationComplete {
+		if !imsActivationCompleteLocked(pdn) {
 			linkedEBI = pdn.DefaultEBI
 			stopDefaultT3485Locked(ue, pdn)
 			pdn.State = "activation-release-cleanup"

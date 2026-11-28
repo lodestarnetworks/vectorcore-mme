@@ -176,3 +176,24 @@ func TestPiggybackedCreateBearerResponseAndModifyBearerRequestMatchSGWDecodeExpe
 		t.Fatalf("piggybacked eNB F-TEID IP got %s, want 198.51.100.196", got)
 	}
 }
+
+func TestIdleRelocationCarriesOnlyTheNewMMEControlEndpoint(t *testing.T) {
+	req := ModifyBearerRequest{
+		IdleMMERelocation: true, SGWC_TEID: 101, MMEC_TEID: 202,
+		MMEC_IP: net.ParseIP("192.0.2.14"), RATType: RATTypeEUTRAN,
+	}
+	msg, err := Decode(req.Encode(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Type != MsgModifyBearerRequest || msg.TEID != req.SGWC_TEID || msg.SeqNum != 7 {
+		t.Fatalf("unexpected request header: type %d TEID %d sequence %d", msg.Type, msg.TEID, msg.SeqNum)
+	}
+	if FindIE(msg.IEs, IETypeBearerContext, 0) != nil {
+		t.Fatal("idle relocation advertised an eNodeB radio tunnel")
+	}
+	sender, err := DecodeFTEID(FindIE(msg.IEs, IETypeFTEID, 0))
+	if err != nil || sender.InterfaceType != IFTypeS11MME || sender.TEID != req.MMEC_TEID || !sender.IP.Equal(req.MMEC_IP) {
+		t.Fatalf("unexpected new MME endpoint: %+v, %v", sender, err)
+	}
+}

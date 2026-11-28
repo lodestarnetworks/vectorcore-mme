@@ -4,6 +4,7 @@ package s1ap
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"net"
 	"testing"
@@ -57,7 +58,7 @@ func setupTwoENBServer(s11 S11Client) (*Server, chan []byte, chan []byte) {
 	tgtCh := make(chan []byte, 16)
 
 	srcEnb := &ENBContext{RemoteAddr: srcAddr, GlobalENBID: roundTripGlobalENBID(srcGlobalID), SetupComplete: true}
-	tgtEnb := &ENBContext{RemoteAddr: tgtAddr, GlobalENBID: roundTripGlobalENBID(tgtGlobalID), SetupComplete: true}
+	tgtEnb := &ENBContext{AcceptedTAs: []SupportedTA{{TAC: 1, BroadcastPLMNs: []BroadcastPLMN{{MCC: "001", MNC: "01"}}}}, RemoteAddr: tgtAddr, GlobalENBID: roundTripGlobalENBID(tgtGlobalID), SetupComplete: true}
 	srv.enbs.Store(srcAddr, srcEnb)
 	srv.enbs.Store(tgtAddr, tgtEnb)
 	srv.sends.Store(srcAddr, (chan<- []byte)(srcCh))
@@ -75,6 +76,9 @@ func makeHOUE(srv *Server) *uecontext.Context {
 	ue.ECMState = emm.ECMConnected
 	ue.ENBS1APID = srcENBID
 	ue.IMSI = "001010099900001"
+	ue.UENetworkCapability = []byte{0x60, 0x60}
+	ue.S1BindingGeneration = 1
+	ue.S1BindingState = uecontext.S1BindingActive
 	ue.DefaultEBI = 5
 	ue.SGWC_TEID = 0xAABB0001
 	ue.SGWC_IP = net.ParseIP("198.51.100.159").To4()
@@ -112,18 +116,15 @@ func makeHOUE(srv *Server) *uecontext.Context {
 // buildTargetIDBytes encodes a TargetID IE value for an intra-LTE TargeteNB-ID.
 func buildTargetIDBytes(g ies.GlobalENBID) []byte {
 	encoded, _ := ies.EncodeGlobalENBID(g)
-	result := make([]byte, 2+len(encoded))
-	result[0] = 0x00 // CHOICE ext=0, index=0 (targetENB-ID)
-	result[1] = 0x00 // SEQUENCE ext=0, iE-Extensions absent
-	copy(result[2:], encoded)
-	return result
+	ta, _ := ies.EncodeTAI(ies.TAI{MCC: "001", MNC: "01", TAC: 1})
+	return append(encoded, ta...)
 }
 
 // buildERABAdmittedListBytes encodes a one-item E-RABAdmittedList IE value.
 func buildERABAdmittedListBytes(ebi uint8, teid uint32, ip net.IP) []byte {
 	iw := aper.NewBitWriter()
 	// 6 preamble bits (ext + 5 optionals)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 7; i++ {
 		iw.WriteBit(0)
 	}
 	// E-RAB-ID (0..15, 4 bits)
@@ -187,7 +188,9 @@ func buildHORequestAckIEs(mmeUEID, tgtENBUEID uint32, ebi uint8, teid uint32, ip
 
 // buildHONotifyIEs builds the IE list for a Handover Notify.
 func buildHONotifyIEs(mmeUEID, tgtENBUEID uint32) []pdu.ProtocolIE {
-	return []pdu.ProtocolIE{
+	tai, _ := ies.EncodeTAI(ies.TAI{MCC: "001", MNC: "01", TAC: 1})
+	ecgi := []byte{0, 0x00, 0xf1, 0x10, 0x00, 0x20, 0x00, 0x10}
+	return []pdu.ProtocolIE{{ID: pdu.IETAI, Value: append([]byte{0}, tai...)}, {ID: pdu.IECGI, Value: ecgi},
 		{ID: pdu.IEMMEUES1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeMMEUEApID(mmeUEID)},
 		{ID: pdu.IEENBS1APID, Criticality: aper.CriticalityReject, Value: ies.EncodeENBUEApID(tgtENBUEID)},
 	}
@@ -230,18 +233,21 @@ func decodeHandoverRequestERABItem(t *testing.T, data []byte) normalizedERABSetu
 		t.Fatal("decoded HO E-RAB item is empty")
 	}
 	r := aper.NewBitReader(itemBytes)
-	if _, err := r.ReadBit(); err != nil {
-		t.Fatalf("decode HO extension bit: %v", err)
-	}
-	if _, err := r.ReadBit(); err != nil {
-		t.Fatalf("decode HO data forwarding presence: %v", err)
-	}
-	if _, err := r.ReadBit(); err != nil {
-		t.Fatalf("decode HO IE extension presence: %v", err)
+	if flags, err := r.ReadBits(3); err != nil || flags != 0 {
+		t.Fatal("invalid extensions")
 	}
 	ebi, err := aper.DecodeConstrainedWholeNumber(r, 0, 15)
 	if err != nil {
-		t.Fatalf("decode HO E-RAB ID: %v", err)
+		t.Fatal(err)
+	}
+	if v, err := r.ReadBit(); err != nil || v != 0 {
+		t.Fatal("invalid address extension")
+	}
+	if v, err := aper.DecodeConstrainedWholeNumber(r, 1, 160); err != nil || v != 32 {
+		t.Fatal("invalid address length")
+	}
+	if _, err := r.ReadOctets(8); err != nil {
+		t.Fatal(err)
 	}
 	if ext, err := r.ReadBit(); err != nil || ext != 0 {
 		t.Fatalf("decode HO QoS extension got %d err=%v, want 0 nil", ext, err)
@@ -273,7 +279,7 @@ func TestHandover_DecodeTargetID(t *testing.T) {
 	// The PLMN BCD codec swaps MNC digits on encode→decode; use the round-tripped form as ground truth.
 	want := roundTripGlobalENBID(original)
 	encoded := buildTargetIDBytes(original)
-	got, err := decodeTargetID(encoded)
+	got, _, err := ies.DecodeTargetENBID(encoded)
 	if err != nil {
 		t.Fatalf("decodeTargetID error: %v", err)
 	}
@@ -291,10 +297,11 @@ func TestHandover_ERABAdmittedList(t *testing.T) {
 	wantIP := net.ParseIP("198.51.100.133").To4()
 
 	data := buildERABAdmittedListBytes(wantEBI, wantTEID, wantIP)
-	gotEBI, gotTEID, gotIP, err := decodeERABAdmittedList(data)
+	admitted, _, err := parseHandoverAdmittedBearers(data)
 	if err != nil {
 		t.Fatalf("decodeERABAdmittedList error: %v", err)
 	}
+	gotEBI, gotTEID, gotIP := admitted[0].EBI, admitted[0].TEID, admitted[0].IP
 	if gotEBI != wantEBI {
 		t.Errorf("EBI: got %d, want %d", gotEBI, wantEBI)
 	}
@@ -400,9 +407,7 @@ func TestHandover_TargetNotFound(t *testing.T) {
 
 func TestHandoverRequiredAdmissionFencesS1ReplacementReservation(t *testing.T) {
 	srv, _, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	if !srv.s1AccessMobilityAllowed() {
-		t.Skip("legacy HandoverRequired positive path is structurally disabled in .21")
-	}
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	admitted := make(chan struct{})
 	resume := make(chan struct{})
@@ -472,7 +477,7 @@ func TestHandover_RequestAck_WrongState(t *testing.T) {
 
 func TestHandover_RequestFailure(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 
 	// Trigger HO Required to put UE in HOStatePreparing.
@@ -514,7 +519,7 @@ func TestHandover_RequestFailure(t *testing.T) {
 
 func TestHandover_PrepTimerExpiry(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 
 	// Set a very short prep timer by manipulating the UE context after sending HO Required.
@@ -548,7 +553,7 @@ func TestHandover_PrepTimerExpiry(t *testing.T) {
 
 func TestHandover_ExecTimerExpiry(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 
 	// Drive through preparation phase.
@@ -587,7 +592,7 @@ func TestHandover_ExecTimerExpiry(t *testing.T) {
 func TestHandover_SuccessfulFlow(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, srcCh, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -721,12 +726,12 @@ func TestHandover_SuccessfulFlow(t *testing.T) {
 	}
 }
 
-// ── MBR failure: UE still moves to target ────────────────────────────────────
+// ── MBR failure: target is not committed ────────────────────────────────────
 
 func TestHandover_MBRFailure(t *testing.T) {
 	mock := newMBRMock(errMBR)
 	srv, srcCh, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -747,10 +752,10 @@ func TestHandover_MBRFailure(t *testing.T) {
 	srv.handleHandoverNotify(tgtAddr, &pdu.PDU{}, buildHONotifyIEs(mmeID, tgtENBID))
 	time.Sleep(150 * time.Millisecond)
 
-	// Even with MBR failure, UE should be on target and source released.
+	// A radio notification alone cannot establish a rejected gateway path.
 	ue.Lock()
-	if ue.ENBGlobalID != tgtAddr {
-		t.Errorf("UE should be on target even after MBR failure, got %q", ue.ENBGlobalID)
+	if ue.ENBGlobalID == tgtAddr {
+		t.Errorf("rejected MBR installed target as current %q", ue.ENBGlobalID)
 	}
 	if ue.HOState != uecontext.HOStateNone {
 		t.Errorf("HOState should be None, got %d", ue.HOState)
@@ -772,7 +777,7 @@ func TestHandover_MBRFailure(t *testing.T) {
 
 func TestHandover_NHAdvanced(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -809,7 +814,7 @@ func TestHandover_NHAdvanced(t *testing.T) {
 
 func TestHandover_OldENBReleased(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -850,7 +855,7 @@ func TestHandover_OldENBReleased(t *testing.T) {
 // UE to appear idle+unaddressable immediately after handover.
 func TestHandover_StaleSourceReleaseIgnored(t *testing.T) {
 	srv, srcCh, tgtCh := setupTwoENBServer(newMBRMock(nil))
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -1002,7 +1007,7 @@ func buildHOCancelIEs(mmeUEID, srcENBUEID uint32) []pdu.ProtocolIE {
 func TestHandoverCancel_DuringPreparing(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, srcCh, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -1039,6 +1044,10 @@ func TestHandoverCancel_DuringPreparing(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Handover Cancel Acknowledge to source")
 	}
+	// Reference APER for procedure 4, source radio ID 100 and MME UE ID 1.
+	if hex.EncodeToString(raw) != "2004000f000002000040020001000840020064" {
+		t.Fatalf("unexpected Handover Cancel Acknowledge encoding: %x", raw)
+	}
 	p, err = pdu.Decode(raw)
 	if err != nil {
 		t.Fatalf("PDU decode error: %v", err)
@@ -1062,7 +1071,7 @@ func TestHandoverCancel_DuringPreparing(t *testing.T) {
 func TestHandoverCancel_DuringExecuting(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, srcCh, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -1132,7 +1141,7 @@ func buildENBStatusTransferIEs(mmeUEID uint32, container []byte) []pdu.ProtocolI
 func TestENBStatusTransfer_RelaysToTargetAsMMEStatusTransfer(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, _, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	mmeID := ue.MMEUES1APID
 
@@ -1187,7 +1196,7 @@ func TestENBStatusTransfer_RelaysToTargetAsMMEStatusTransfer(t *testing.T) {
 func TestHandoverRequestIncludesHandoverRestrictionListWhenNRRestricted(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, _, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	plmn, _ := ies.EncodePLMN("001", "01")
 	tai := &emm.TAI{TAC: 1}
@@ -1239,7 +1248,7 @@ func TestHandoverRequestIncludesHandoverRestrictionListWhenNRRestricted(t *testi
 func TestHandoverRequestOmitsHandoverRestrictionListWhenNotRestricted(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv, _, tgtCh := setupTwoENBServer(mock)
-	requireS1AccessMobilityEnabled(t, srv)
+	srv.cfg.S1Handover = true
 	ue := makeHOUE(srv)
 	plmn, _ := ies.EncodePLMN("001", "01")
 	tai := &emm.TAI{TAC: 1}

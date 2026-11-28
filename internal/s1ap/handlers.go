@@ -558,6 +558,7 @@ type Server struct {
 	// Reset from being misattributed after the eNB reuses its numeric ID.
 	// s1TupleMutationMu is also the atomic lookup->Reset reservation barrier for
 	// every authoritative S1 tuple publisher. See s1_tuple_registry.go.
+	handoverTargets                sync.Map // releasedTemporaryS1Key -> handoverTargetReservation
 	s1TupleMutationMu              sync.Mutex
 	s1AssociationResetAdmissions   map[s1AssociationKey]*s1AssociationResetAdmission
 	nextS1AssociationResetToken    uint64

@@ -283,6 +283,10 @@ func (s *Server) recordReleasedTemporaryS1TupleLocked(remote string, epoch uint6
 // pre-admission failure cancels it. An admitted/ambiguous failure also becomes
 // a tombstone because the peer may already have acted on the command.
 func (s *Server) reserveTemporaryS1ReleaseTuple(remote string, epoch uint64, mmeUEID, enbUEID uint32) (releasedTemporaryS1Key, uint64, bool, error) {
+	return s.reserveS1ReleaseWrite(remote, epoch, mmeUEID, enbUEID, false)
+}
+
+func (s *Server) reserveS1ReleaseWrite(remote string, epoch uint64, mmeUEID, enbUEID uint32, obsoleteSource bool) (releasedTemporaryS1Key, uint64, bool, error) {
 	key := releasedTemporaryS1Key{Remote: remote, Epoch: epoch, ENBID: enbUEID}
 	if remote == "" {
 		return key, 0, false, fmt.Errorf("temporary S1 release requires a remote association")
@@ -309,7 +313,7 @@ func (s *Server) reserveTemporaryS1ReleaseTuple(remote string, epoch uint64, mme
 		s.temporaryS1ReleaseReservations = make(map[releasedTemporaryS1Key]map[uint32]*temporaryS1ReleaseOwner)
 	}
 	s.temporaryS1ReleaseReservations[key] = map[uint32]*temporaryS1ReleaseOwner{mmeUEID: {
-		token: s.nextTemporaryS1ReleaseToken, mmeUEID: mmeUEID, done: make(chan struct{}),
+		token: s.nextTemporaryS1ReleaseToken, mmeUEID: mmeUEID, obsoleteSource: obsoleteSource, done: make(chan struct{}),
 	}}
 	s.bumpS1TupleInvariantGenerationLocked()
 	return key, s.nextTemporaryS1ReleaseToken, false, nil
@@ -380,7 +384,7 @@ func (s *Server) isReleasedTemporaryS1TupleLocked(key releasedTemporaryS1Key, mm
 		return true
 	}
 	owner := s.temporaryS1ReleaseReservations[key][mmeUEID]
-	return owner != nil && owner.admitted
+	return owner != nil && owner.admitted && !owner.obsoleteSource
 }
 
 func (s *Server) lookupUEBySTMSI(mmec uint8, mtmsi uint32) (*uecontext.Context, string, bool) {

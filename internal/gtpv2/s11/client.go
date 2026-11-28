@@ -308,6 +308,16 @@ func (c *Client) SendMBR(mmeUEID uint32, req *gtpv2.ModifyBearerRequest) error {
 	if req == nil {
 		return errors.New("s11: nil MBR")
 	}
+	if req.IdleMMERelocation {
+		ip := req.MMEC_IP.To4()
+		if req.SGWC_TEID == 0 || req.CorrelationID == "" || req.MMEC_TEID == 0 || req.ExpectedMMES11TEID != req.MMEC_TEID ||
+			ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+			return errors.New("s11: idle MME relocation requires a correlated transaction and valid S11 endpoints")
+		}
+		if req.EBI != 0 || req.ENBU_TEID != 0 || len(req.ENBU_IP) != 0 || len(req.Bearers) != 0 {
+			return errors.New("s11: idle MME relocation cannot set a radio bearer")
+		}
+	}
 	if req.CorrelationID != "" && req.ExpectedMMES11TEID == 0 {
 		return errors.New("s11: correlated MBR requires expected MME S11 TEID")
 	}
@@ -502,6 +512,9 @@ func (c *Client) SendDDNFailureIndication(peer string, teid uint32, inboundSeq u
 }
 
 func (c *Client) SendCreateBearerResponseWithPiggybackMBR(peer string, teid uint32, seq uint32, cause uint8, bearers []gtpv2.CreateBearerBearer, meta *gtpv2.CreateBearerResponseMeta, mmeUEID uint32, mbr *gtpv2.ModifyBearerRequest) (uint32, error) {
+	if mbr == nil || mbr.IdleMMERelocation {
+		return 0, errors.New("s11: piggybacking requires an access bearer update")
+	}
 	cbResp := gtpv2.EncodeCreateBearerResponseWithMeta(teid, seq, cause, bearers, meta)
 	var mbrRaw []byte
 	var encodeErr error

@@ -114,6 +114,7 @@ type CreateSessionResponse struct {
 	EBI                uint8
 	PCO                []byte
 	APNRestriction     uint8
+	HasAPNRestriction  bool
 	AMBRUplink         uint32
 	AMBRDownlink       uint32
 }
@@ -150,12 +151,7 @@ func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 	resp.SGWC_TEID = sgwc.TEID
 	resp.SGWC_IP = sgwc.IP
 
-	if pgwcFTEID := FindIE(m.IEs, IETypeFTEID, 1); pgwcFTEID != nil {
-		if pgwc, err := DecodeFTEID(pgwcFTEID); err == nil {
-			resp.PGWC_TEID = pgwc.TEID
-			resp.PGWC_IP = pgwc.IP
-		}
-	}
+	resp.PGWC_TEID, resp.PGWC_IP = confirmedPGWEndpoint(m.IEs, 1, IFTypeS5S8PGWC)
 
 	// An accepted PDN session must carry a complete address allocation.
 	paaIE := FindIE(m.IEs, IETypePAA, 0)
@@ -168,8 +164,9 @@ func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 	resp.UEIPv6 = address.UEIPv6
 	resp.IPv6PrefixLength = address.IPv6PrefixLength
 
-	if apnRestrictionIE := FindIE(m.IEs, IETypeAPNRestriction, 0); apnRestrictionIE != nil && len(apnRestrictionIE.Value) >= 1 {
+	if apnRestrictionIE := uniqueSessionIE(m.IEs, IETypeAPNRestriction, 0); apnRestrictionIE != nil && len(apnRestrictionIE.Value) == 1 {
 		resp.APNRestriction = apnRestrictionIE.Value[0]
+		resp.HasAPNRestriction = true
 	}
 
 	if ambrIE := FindIE(m.IEs, IETypeAMBR, 0); ambrIE != nil && len(ambrIE.Value) == 8 {
@@ -212,12 +209,33 @@ func DecodeCreateSessionResponse(m *Message) (*CreateSessionResponse, error) {
 			resp.SGWU_IP = sgwu.IP
 		}
 	}
-	if pgwuFTEID := FindIE(bcIEs, IETypeFTEID, 2); pgwuFTEID != nil {
-		if pgwu, err := DecodeFTEID(pgwuFTEID); err == nil {
-			resp.PGWU_TEID = pgwu.TEID
-			resp.PGWU_IP = pgwu.IP
-		}
+	// Only the unambiguous accepted default bearer can confirm the PGW tunnel.
+	bearerCause, _ := DecodeCause(uniqueSessionIE(bcIEs, IETypeCause, 0))
+	if IsAcceptedCause(bearerCause) && uniqueSessionIE(m.IEs, IETypeBearerContext, 0) != nil &&
+		uniqueSessionIE(bcIEs, IETypeEBI, 0) != nil {
+		resp.PGWU_TEID, resp.PGWU_IP = confirmedPGWEndpoint(bcIEs, 2, IFTypeS5S8PGWU)
 	}
 
 	return resp, nil
+}
+
+func uniqueSessionIE(ies []IE, kind, instance uint8) *IE {
+	var found *IE
+	for i := range ies {
+		if ies[i].Type == kind && ies[i].Instance == instance {
+			if found != nil {
+				return nil
+			}
+			found = &ies[i]
+		}
+	}
+	return found
+}
+
+func confirmedPGWEndpoint(ies []IE, instance, iface uint8) (uint32, net.IP) {
+	f, err := DecodeFTEID(uniqueSessionIE(ies, IETypeFTEID, instance))
+	if err != nil || f.InterfaceType != iface || f.TEID == 0 || !f.IP.IsGlobalUnicast() {
+		return 0, nil
+	}
+	return f.TEID, f.IP
 }

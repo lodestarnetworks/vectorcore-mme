@@ -1,6 +1,8 @@
 # Lodestar VectorCore-MME Patched compared with stock VectorCore
 
-This compares the version used on Lodestar’s 4G network on 28 November 2026 with stock VectorCore MME at commit `04d436e`. The upstream commit is a comparison point. The historical fork point is unknown. The examples come from the source code and regression tests. [Stock source used for the comparison](https://github.com/vectorcore-mobile/vectorcore-mme/tree/04d436ed1589b0f0882e6a061a025a752d87376f)
+This compares the tagged `lodestar-runtime-20261128` snapshot from Lodestar’s 4G network with stock VectorCore MME at commit `04d436e`. The upstream commit is a comparison point. The historical fork point is unknown. The examples come from the source code and regression tests. [Stock source used for the comparison](https://github.com/vectorcore-mobile/vectorcore-mme/tree/04d436ed1589b0f0882e6a061a025a752d87376f)
+
+The mobility feature branch adds optional S1 handover and includes the subsequent paging fix for a busy phone context. The two lists below describe the tagged release. [Current feature-branch capabilities and limits](MOBILITY.md)
 
 ## What Lodestar VectorCore-MME Patched does better
 

@@ -350,6 +350,13 @@ func (s *Server) hasPendingERABModificationLocked(ue *uecontext.Context) bool {
 // S11 session or mutate an access TEID keeps the collision on its temporary S1
 // tuple; it may not overlap the all-session RABR snapshot.
 func (s *Server) s1ReplacementAccessStableLocked(ue *uecontext.Context) (bool, string) {
+	if ue.HOState != uecontext.HOStateNone {
+		return false, "handover"
+	}
+	return s.accessSessionStableLocked(ue)
+}
+
+func (s *Server) accessSessionStableLocked(ue *uecontext.Context) (bool, string) {
 	if s.hasPendingCreateSessionLocked(ue) {
 		return false, "owned-create-session"
 	}
@@ -364,9 +371,6 @@ func (s *Server) s1ReplacementAccessStableLocked(ue *uecontext.Context) (bool, s
 	}
 	if len(ue.PendingERABProcedures) != 0 {
 		return false, "pending-erab-procedure"
-	}
-	if ue.HOState != uecontext.HOStateNone {
-		return false, "handover"
 	}
 	if s.hasPendingAccessModifyBearerLocked(ue) {
 		return false, "owned-access-modify-bearer"

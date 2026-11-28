@@ -3,49 +3,50 @@
 package s1ap
 
 import (
-	"fmt"
+	"bytes"
+	"math"
 	"net"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/vectorcore/mme/internal/gateway"
 	"github.com/vectorcore/mme/internal/gtpv2"
 	"github.com/vectorcore/mme/internal/gtpv2/s10"
 	s11teid "github.com/vectorcore/mme/internal/gtpv2/s11"
 	"github.com/vectorcore/mme/internal/metrics"
 	"github.com/vectorcore/mme/internal/models"
+	"github.com/vectorcore/mme/internal/nas"
 	"github.com/vectorcore/mme/internal/nas/emm"
 	"github.com/vectorcore/mme/internal/nas/security"
 	"github.com/vectorcore/mme/internal/s1ap/ies"
 	"github.com/vectorcore/mme/internal/uecontext"
 )
 
-// resolveOldMME checks the S10 peer config for a peer whose MMEC matches the GUTI.
-// Returns the peer's UDP address ("ip:port") if found.
+// Resolve a unique configured old GUMMEI. Omitted PLMN means the local PLMN.
 func (s *Server) resolveOldMME(guti *emm.GUTI) (string, bool) {
-	for _, peer := range s.s10Cfg.Peers {
-		if peer.MMEC != guti.MMEC {
-			continue
-		}
-		// If MMEGI is configured in the peer entry, verify it matches.
-		if peer.MMEGI != 0 && peer.MMEGI != guti.MMEGI {
-			continue
-		}
-		// If MCC/MNC are configured, verify the GUTI PLMN matches.
-		if peer.MCC != "" && peer.MNC != "" {
-			peerPLMN, err := ies.EncodePLMN(peer.MCC, peer.MNC)
-			if err == nil && len(peerPLMN) == 3 {
-				if peerPLMN[0] != guti.PLMN[0] || peerPLMN[1] != guti.PLMN[1] || peerPLMN[2] != guti.PLMN[2] {
-					continue
-				}
-			}
-		}
-		if peer.Address == "" {
-			continue
-		}
-		return peer.Address, true
+	if guti == nil {
+		return "", false
 	}
-	return "", false
+	address := ""
+	for _, peer := range s.s10Cfg.Peers {
+		if peer.MMEC != guti.MMEC || (peer.MMEGI != 0 && peer.MMEGI != guti.MMEGI) || peer.Address == "" {
+			continue
+		}
+		mcc, mnc := peer.MCC, peer.MNC
+		if mcc == "" && mnc == "" {
+			mcc, mnc = s.nfCfg.MCC, s.nfCfg.MNC
+		}
+		plmn, err := ies.EncodePLMN(mcc, mnc)
+		if err != nil || !bytes.Equal(plmn, guti.PLMN[:]) {
+			continue
+		}
+		if address != "" && address != peer.Address {
+			return "", false
+		}
+		address = peer.Address
+	}
+	return address, address != ""
 }
 
 // handleInterMMETAU is the new-MME goroutine for inter-MME TAU. tempUE is the
@@ -64,7 +65,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 		zap.String("peer_mme", peerAddr),
 		zap.String("procedure", "InterMMETAU"),
 	)
-	if !s.s1AccessMobilityAllowed() {
+	if !s.interMMETAUAllowed() {
 		log.Warn("s10: inter-MME TAU is fail-closed in .21 pending exact S11 ownership")
 		// EMM cause 10 explicitly tells the UE that its retained network
 		// context is no longer usable and drives a clean Attach. Cause 17
@@ -90,6 +91,7 @@ func (s *Server) handleInterMMETAU(tempUE *uecontext.Context, oldGUTI *emm.GUTI,
 	}
 
 	req := &s10.ContextRequest{
+		OldGUTI:       *oldGUTI,
 		SenderFTEID:   localFTEID,
 		RawTAURequest: nasPDU,
 	}
@@ -150,7 +152,7 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 		apn = pdn.APN
 	}
 	importedPDN := &uecontext.PDNContext{
-		APN: apn, UEIPv4: pdn.UEIPv4, UEIPv6: pdn.UEIPv6,
+		APN: apn, UEIPv4: bytes.Clone(pdn.UEIPv4), UEIPv6: bytes.Clone(pdn.UEIPv6),
 		NetworkPDNType: recoveryPDNType(pdn.PDNType, pdn.UEIPv4, pdn.UEIPv6),
 	}
 	if (ipv4OnlyIMSService(apn, 0) || ipv4OnlyIMSService(pdn.APN, 0)) && pdnHasIPv6(importedPDN) {
@@ -164,6 +166,22 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 		return
 	}
 
+	// The first eleven restriction bits have corresponding S6a and S10
+	// meanings. Later bits have different assignments in the two interfaces.
+	imei, imeisv, equipmentOK := decodeS10Equipment(mm.MEI)
+	if !equipmentOK || mm.AccessRestrictions > 0x07ff || mm.UsedAMBR != nil ||
+		(mm.SubscribedAMBR != nil && (mm.SubscribedAMBR.UplinkKbps > math.MaxUint32/1000 || mm.SubscribedAMBR.DownlinkKbps > math.MaxUint32/1000)) {
+		s.sendTAUReject(tempUE.MMEUES1APID, emm.CauseImplicitlyDetached)
+		s.removeUEContext(tempUE)
+		return
+	}
+	qos, err := gtpv2.ParseBearerQoS(pdn.BearerQoS)
+	if err != nil || pdn.APNAMBRUp > math.MaxUint32/1000 || pdn.APNAMBRDown > math.MaxUint32/1000 ||
+		mm.IntAlg == 0 || mm.IntAlg > 2 || mm.EncAlg > 2 || qos.UplinkMBR != 0 || qos.DownlinkMBR != 0 || qos.UplinkGBR != 0 || qos.DownlinkGBR != 0 {
+		s.sendTAUReject(tempUE.MMEUES1APID, emm.CauseImplicitlyDetached)
+		s.removeUEContext(tempUE)
+		return
+	}
 	// Derive NAS keys from the imported KASME.
 	knasInt, knasEnc, err := security.DeriveNASKeys(mm.KASME, mm.IntAlg, mm.EncAlg)
 	if err != nil {
@@ -181,6 +199,15 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 	mmeUEID := tempUE.MMEUES1APID
 
 	// Import security context.
+	tempUE.IMEI, tempUE.IMEISV = imei, imeisv
+	tempUE.AccessRestrictionData = gateway.AccessRestrictionData(mm.AccessRestrictions)
+	if mm.SubscribedAMBR != nil {
+		tempUE.UEAMBRUp = mm.SubscribedAMBR.UplinkKbps * 1000
+		tempUE.UEAMBRDown = mm.SubscribedAMBR.DownlinkKbps * 1000
+	}
+	tempUE.NASKSI = mm.KSI
+	tempUE.UENetworkCapability = append([]byte(nil), mm.UENetworkCapability...)
+	tempUE.MSNetworkCapability = append([]byte(nil), mm.MSNetworkCapability...)
 	tempUE.KASME = make([]byte, len(mm.KASME))
 	copy(tempUE.KASME, mm.KASME)
 	tempUE.KNASint = knasInt
@@ -200,11 +227,11 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 	// Import bearer context.
 	tempUE.DefaultEBI = pdn.EBI
 	tempUE.SGWC_TEID = pdn.SGWC_FTEID.TEID
-	tempUE.SGWC_IP = pdn.SGWC_FTEID.IP
+	tempUE.SGWC_IP = bytes.Clone(pdn.SGWC_FTEID.IP)
 	tempUE.SGWU_TEID = pdn.SGWU_FTEID.TEID
-	tempUE.SGWU_IP = pdn.SGWU_FTEID.IP
-	tempUE.ENBU_TEID = pdn.ENBU_FTEID.TEID
-	tempUE.ENBU_IP = pdn.ENBU_FTEID.IP
+	tempUE.SGWU_IP = bytes.Clone(pdn.SGWU_FTEID.IP)
+	tempUE.ENBU_TEID = 0
+	tempUE.ENBU_IP = nil
 	tempUE.UEIPv4 = append(net.IP(nil), pdn.UEIPv4...)
 	tempUE.UEIPv6 = append(net.IP(nil), pdn.UEIPv6...)
 	tempUE.IPv6PrefixLength = pdn.IPv6PrefixLength
@@ -213,6 +240,29 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 		tempUE.APN = pdn.APN
 	}
 
+	tempUE.SGWAddress = net.JoinHostPort(pdn.SGWC_FTEID.IP.String(), "2123")
+	importedPDN.SGWAddress = tempUE.SGWAddress
+	importedPDN.SGWC_TEID = pdn.SGWC_FTEID.TEID
+	importedPDN.SGWC_IP = bytes.Clone(pdn.SGWC_FTEID.IP)
+	importedPDN.SGWU_TEID = pdn.SGWU_FTEID.TEID
+	importedPDN.SGWU_IP = bytes.Clone(pdn.SGWU_FTEID.IP)
+	importedPDN.ConfirmedPGWTEID = pdn.PGWC_FTEID.TEID
+	importedPDN.ConfirmedPGWControl = bytes.Clone(pdn.PGWC_FTEID.IP)
+	importedPDN.ConfirmedPGWUserTEID = pdn.PGWU_FTEID.TEID
+	importedPDN.ConfirmedPGWUser = bytes.Clone(pdn.PGWU_FTEID.IP)
+	importedPDN.APNAMBRUp = pdn.APNAMBRUp * 1000
+	importedPDN.APNAMBRDown = pdn.APNAMBRDown * 1000
+	importedPDN.APNRestriction = copyS10Octet(pdn.APNRestriction)
+	importedPDN.SelectionMode = copyS10Octet(pdn.SelectionMode)
+	importedPDN.IPv6PrefixLength = pdn.IPv6PrefixLength
+	importedPDN.DefaultEBI = pdn.EBI
+	importedPDN.QCI = qos.QCI
+	importedPDN.ARPPriority = qos.PriorityLevel
+	importedPDN.PreemptionCapability = qos.PreemptionCapability
+	importedPDN.PreemptionVulnerability = qos.PreemptionVulnerability
+	importedPDN.NASAccepted = true
+	importedPDN.State = "active"
+	tempUE.PDNs[apn] = importedPDN
 	// Store S10 transient state for the Context Acknowledge after ULA (if S6a enabled).
 	tempUE.S10OldMMEAddr = oldMMEAddr
 	tempUE.S10OldMMETEID = resp.SenderFTEID.TEID
@@ -271,138 +321,167 @@ func (s *Server) importContextAndContinueTAU(tempUE *uecontext.Context, tai *ies
 	s.finishInterMMETAU(tempUE, log, oldMMEAddr, resp.SenderFTEID.TEID)
 }
 
-// finishInterMMETAU completes the inter-MME TAU after context import (and optional ULA).
-// Called directly (S6a disabled) or from HandleULAResult via s10Addr/s10TEID cleared from UE fields.
-func (s *Server) finishInterMMETAU(ue *uecontext.Context, log *zap.Logger, s10Addr string, s10TEID uint32) {
+// finishInterMMETAU requests a control-plane transfer. The radio path on the
+// old site is never sent to the gateway by an idle tracking-area update.
+func (s *Server) finishInterMMETAU(ue *uecontext.Context, log *zap.Logger, oldPeer string, oldTEID uint32) {
 	if log == nil {
 		log = s.log
 	}
-	ue.Lock()
-	mmeUEID := ue.MMEUES1APID
-	ue.S10OldMMEAddr = ""
-	ue.S10OldMMETEID = 0
-	ue.Unlock()
-
-	// Send TAU Accept with a new local GUTI after inter-MME context import.
-	if err := s.sendTAUAcceptWithGUTIReallocation(ue, log, "inter_mme_tau"); err != nil {
-		log.Warn("s10: sendTAUAccept failed after context import", zap.Error(err))
-	}
-
-	// Count the imported UE. The old MME decremented AttachedUEs in HandleContextAcknowledge;
-	// we must increment here so the gauge stays accurate across the transfer.
-	metrics.AttachedUEs.Inc()
-
-	// When no GUTI realloc is pending the UE is immediately registered; send EMM Information.
-	ue.Lock()
-	step := ue.AttachStep
-	ue.Unlock()
-	if step == uecontext.AttachStepNone {
-		s.sendPostTAUEMMInformation(ue, log)
-	}
-
-	// Acknowledge the context transfer to the old MME.
-	if s10Addr != "" {
-		if err := s.s10.SendContextAcknowledge(s10Addr, s10TEID, gtpv2.CauseRequestAccepted); err != nil {
-			log.Warn("s10: SendContextAcknowledge failed", zap.Error(err))
-		}
-	}
-
-	// Send Modify Bearer Request to update the SGW with the new MME's S11 TEID.
-	s.sendInterMMETAUMBR(ue, log)
-
-	s.persistUERecoverySnapshot(ue, models.RecoveryStateActiveSnapshot, "ESTABLISHED")
-
-	metrics.InterMMETAUTotal.WithLabelValues("success").Inc()
-	log.Info("s10: inter-MME TAU complete", zap.Uint32("mme_ue_id", mmeUEID))
-}
-
-// sendInterMMETAUMBR allocates a new local S11 TEID and sends a Modify Bearer Request
-// to notify the SGW of the new MME's control-plane endpoint.
-func (s *Server) sendInterMMETAUMBR(ue *uecontext.Context, log *zap.Logger) {
-	localTEID := s11teid.AllocateTEID()
-	owner, req, ownerErr := s.publishInterMMETAUMBR(ue, localTEID)
-	if ownerErr != nil {
-		log.Warn("s10: inter-MME TAU MBR owner rejected",
-			zap.Error(ownerErr))
-		metrics.InterMMETAUTotal.WithLabelValues("s11_error").Inc()
+	owner, req, err := s.publishInterMMETAUMBR(ue, s11teid.AllocateTEID(), oldPeer, oldTEID)
+	if err != nil {
+		log.Warn("s10: idle gateway transfer not admitted", zap.Error(err))
 		return
 	}
 	if err := s.s11.SendMBR(owner.MMEUEID, req); err != nil {
-		log.Warn("s10: inter-MME TAU MBR failed (data path may degrade)",
-			zap.Uint32("mme_ue_id", owner.MMEUEID), zap.Error(err))
 		s.HandleMBRResult(owner.MMEUEID, owner.CorrelationID, nil, err)
 	}
 }
 
-// --- Old MME role ---
+// Called only for the exact correlated peer, tunnel, UE and radio generation.
+// Silence on an ambiguous gateway result prevents the old MME from treating a
+// timeout as authority to discard the only copy of the subscriber state.
+func (s *Server) finishInterMMEGatewayResult(owner *pendingProcedureModifyBearer, accepted bool, callbackErr error) {
+	if !accepted || callbackErr != nil {
+		metrics.InterMMETAUTotal.WithLabelValues("s11_error").Inc()
+		return
+	}
+	ue, _, release, ok := s.beginAsyncUEOperation(owner.MMEUEID, "inter-mme-gateway-result", func(candidate *uecontext.Context) bool {
+		return candidate == owner.UE && candidate.S1BindingGeneration == owner.BindingGeneration &&
+			candidate.LocalS11TEID == owner.MMES11TEID && candidate.S10OldMMEAddr == owner.OldMMEPeer &&
+			candidate.S10OldMMETEID == owner.OldMMETEID && candidate.EMMState == emm.StateTrackingAreaUpdating
+	})
+	if !ok {
+		return
+	}
+	defer release()
+	if err := s.sendTAUAcceptWithGUTIReallocation(ue, s.log, "inter_mme_tau"); err != nil {
+		s.log.Warn("s10: TAU Accept could not be sent after gateway transfer", zap.Error(err))
+		return
+	}
+	if err := s.s10.SendContextAcknowledge(owner.OldMMEPeer, owner.OldMMETEID, gtpv2.CauseRequestAccepted); err != nil {
+		s.log.Warn("s10: transfer acknowledgement could not be sent", zap.Error(err))
+		return
+	}
+	metrics.AttachedUEs.Inc()
+	ue.Lock()
+	if ue.S10OldMMEAddr == owner.OldMMEPeer && ue.S10OldMMETEID == owner.OldMMETEID {
+		ue.S10OldMMEAddr = ""
+		ue.S10OldMMETEID = 0
+	}
+	step := ue.AttachStep
+	ue.Unlock()
+	if step == uecontext.AttachStepNone {
+		s.sendPostTAUEMMInformation(ue, s.log)
+	}
+	s.persistUERecoverySnapshot(ue, models.RecoveryStateActiveSnapshot, "ESTABLISHED")
+	metrics.InterMMETAUTotal.WithLabelValues("success").Inc()
+}
 
 // HandleContextRequest implements ContextRequestHandler (old MME role).
 // It finds the UE by the GUTI decoded from the TAU Request and returns the context.
 func (s *Server) HandleContextRequest(srcAddr string, req *s10.ContextRequest) (
 	*s10.ContextResponse, uint32, bool) {
 
-	log := s.log.With(zap.String("src", srcAddr), zap.String("role", "old_mme"))
-
-	guti, err := s.extractGUTIFromTAURequest(req.RawTAURequest)
-	if err != nil {
-		log.Warn("s10: cannot extract GUTI from TAU Request", zap.Error(err))
+	if !s.interMMETAUAllowed() {
 		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
 	}
+	return s.prepareContextExport(srcAddr, req)
+}
 
-	gutiStr := uecontext.SerialiseGUTI(guti)
+// prepareContextExport verifies the complete UE request before copying any key
+// material. The transport separately restricts peers and binds the transaction.
+func (s *Server) prepareContextExport(srcAddr string, req *s10.ContextRequest) (*s10.ContextResponse, uint32, bool) {
+	log := s.log.With(zap.String("src", srcAddr), zap.String("role", "old_mme"))
+	if req == nil {
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	gutiStr := uecontext.SerialiseGUTI(&req.OldGUTI)
 	ue, ok := s.ueManager.GetByGUTI(gutiStr)
 	if !ok {
 		log.Warn("s10: UE not found by GUTI", zap.String("guti", gutiStr))
 		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
 	}
 
+	lease, admitted := s.ueManager.AcquireOperationLifetime(ue)
+	if !admitted {
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	defer lease.Release()
 	ue.Lock()
+	count, verified := verifiedS10TAUCountLocked(ue, req)
+	if !verified {
+		ue.Unlock()
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
 	mmeUEID := ue.MMEUES1APID
 	imsi := ue.IMSI
-	qci := uint8(0)
-	if primary := ue.PDNs[ue.APN]; primary != nil {
-		qci = primary.QCI
-	}
-	exportedPDN := &uecontext.PDNContext{
-		APN: ue.APN, UEIPv4: ue.UEIPv4, UEIPv6: ue.UEIPv6,
-		NetworkPDNType: recoveryPDNType(ue.NetworkPDNType, ue.UEIPv4, ue.UEIPv6),
-	}
-	if ipv4OnlyIMSService(ue.APN, qci) && pdnHasIPv6(exportedPDN) {
+	primary := ue.PDNs[ue.APN]
+	if primary == nil || len(ue.PDNs) != 1 || primary.State != "active" || primary.APN != ue.APN || primary.DefaultEBI != ue.DefaultEBI ||
+		primary.NetworkPDNType != ue.NetworkPDNType || !primary.UEIPv4.Equal(ue.UEIPv4) || !primary.UEIPv6.Equal(ue.UEIPv6) || primary.IPv6PrefixLength != ue.IPv6PrefixLength ||
+		ue.Roaming.IsRoaming || primary.LogicalPGWInterface == uecontext.LogicalPGWInterfaceS8 || primary.APNOIReplacement != "" || ue.SubscriberAPNOIReplacement != "" ||
+		primary.SGWC_TEID != ue.SGWC_TEID || !primary.SGWC_IP.Equal(ue.SGWC_IP) || primary.SGWU_TEID != ue.SGWU_TEID || !primary.SGWU_IP.Equal(ue.SGWU_IP) ||
+		primary.APNAMBRUp%1000 != 0 || primary.APNAMBRDown%1000 != 0 ||
+		primary.ConfirmedPGWTEID == 0 || primary.ConfirmedPGWUserTEID == 0 ||
+		primary.ConfirmedPGWControl.To4() == nil || primary.ConfirmedPGWUser.To4() == nil ||
+		(ipv4OnlyIMSService(ue.APN, primary.QCI) && pdnHasIPv6(primary)) {
 		ue.Unlock()
-		log.Warn("s10: refusing export of IPv6 IMS/VoLTE session")
 		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	// Do not silently truncate a session, equipment identity or a policy
+	// that this single-PDN export profile cannot reconstruct at its peer.
+	mei, equipmentOK := encodeS10Equipment(ue.IMEI, ue.IMEISV)
+	if !equipmentOK || s10.ValidateTransferIdentities(imsi, ue.MSISDN) != nil || !ue.SGWC_IP.To4().IsGlobalUnicast() || ue.SGWC_TEID == 0 || ue.AuthChallengeUnconfirmed || ue.PendingPDN != nil || len(ue.PendingERABProcedures) != 0 ||
+		ue.TAUCompletePending || ue.SGsState == uecontext.SGsUEAssociated || ue.SGsState == uecontext.SGsUELAUpdateRequested ||
+		ue.SMSRegistrationState == uecontext.SMSRegistrationPending || ue.SMSRegistrationState == uecontext.SMSRegistrationRegistered ||
+		len(ue.DedicatedBearers) > 0 || len(ue.PendingBearerTransactions) > 0 || ue.AccessRestrictionData > 0x07ff || ue.S1ResetPending || ue.S1ReleasePending || ue.S1DisconnectPending || ue.S1TerminalRemovalPending {
+		ue.Unlock()
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	var subscribed *gtpv2.MMContextAMBR
+	if ue.UEAMBRUp != 0 || ue.UEAMBRDown != 0 {
+		if ue.UEAMBRUp%1000 != 0 || ue.UEAMBRDown%1000 != 0 {
+			ue.Unlock()
+			return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+		}
+		subscribed = &gtpv2.MMContextAMBR{UplinkKbps: ue.UEAMBRUp / 1000, DownlinkKbps: ue.UEAMBRDown / 1000}
 	}
 	resp := &s10.ContextResponse{
 		Cause: gtpv2.CauseRequestAccepted,
 		IMSI:  imsi,
 		MMContext: gtpv2.MMContextParams{
-			IntAlg:     ue.IntAlg,
-			EncAlg:     ue.EncAlg,
-			NCC:        ue.NCC,
-			ULNASCount: uint32(ue.ULNASCount),
-			DLNASCount: uint32(ue.DLNASCount),
-			KASME:      append([]byte(nil), ue.KASME...),
-			NH:         append([]byte(nil), ue.NH...),
-			MSISDN:     ue.MSISDN,
-			APN:        ue.APN,
+			MEI:                 mei,
+			AccessRestrictions:  uint16(ue.AccessRestrictionData),
+			SubscribedAMBR:      subscribed,
+			IntAlg:              ue.IntAlg,
+			EncAlg:              ue.EncAlg,
+			NCC:                 ue.NCC,
+			KSI:                 ue.NASKSI,
+			UENetworkCapability: append([]byte(nil), ue.UENetworkCapability...),
+			MSNetworkCapability: append([]byte(nil), ue.MSNetworkCapability...),
+			ULNASCount:          count,
+			DLNASCount:          uint32(ue.DLNASCount),
+			KASME:               append([]byte(nil), ue.KASME...),
+			NH:                  append([]byte(nil), ue.NH...),
+			MSISDN:              ue.MSISDN,
+			APN:                 ue.APN,
 		},
 		PDNConnection: gtpv2.PDNParams{
 			EBI: ue.DefaultEBI,
 			SGWC_FTEID: gtpv2.FTEID{
 				InterfaceType: gtpv2.IFTypeS11S4SGW,
 				TEID:          ue.SGWC_TEID,
-				IP:            ue.SGWC_IP,
+				IP:            bytes.Clone(ue.SGWC_IP),
 			},
 			SGWU_FTEID: gtpv2.FTEID{
 				InterfaceType: gtpv2.IFTypeS1USGW,
 				TEID:          ue.SGWU_TEID,
-				IP:            ue.SGWU_IP,
+				IP:            bytes.Clone(ue.SGWU_IP),
 			},
-			ENBU_FTEID: gtpv2.FTEID{
-				InterfaceType: gtpv2.IFTypeS1UENB,
-				TEID:          ue.ENBU_TEID,
-				IP:            ue.ENBU_IP,
-			},
+			PGWC_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS5S8PGWC, TEID: primary.ConfirmedPGWTEID, IP: bytes.Clone(primary.ConfirmedPGWControl)},
+			PGWU_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS5S8PGWU, TEID: primary.ConfirmedPGWUserTEID, IP: bytes.Clone(primary.ConfirmedPGWUser)},
+			BearerQoS:  gtpv2.EncodeBearerQoS(primary.QCI, primary.ARPPriority, primary.PreemptionCapability, primary.PreemptionVulnerability).Value,
+			APNAMBRUp:  primary.APNAMBRUp / 1000, APNAMBRDown: primary.APNAMBRDown / 1000,
+			SelectionMode: copyS10Octet(primary.SelectionMode), APNRestriction: copyS10Octet(primary.APNRestriction),
 			PDNType:          recoveryPDNType(ue.NetworkPDNType, ue.UEIPv4, ue.UEIPv6),
 			UEIPv4:           append(net.IP(nil), ue.UEIPv4...),
 			UEIPv6:           append(net.IP(nil), ue.UEIPv6...),
@@ -410,6 +489,15 @@ func (s *Server) HandleContextRequest(srcAddr string, req *s10.ContextRequest) (
 			APN:              ue.APN,
 		},
 	}
+	if _, err := gtpv2.EncodePDNConnection(resp.PDNConnection); err != nil {
+		ue.Unlock()
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	if _, err := gtpv2.EncodeMMContext(resp.MMContext); err != nil {
+		ue.Unlock()
+		return &s10.ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
+	}
+	ue.ULNASCount = security.NASCount(count)
 	ue.Unlock()
 
 	log.Info("s10: sending Context Response", zap.String("imsi", imsi), zap.Uint32("mme_ue_id", mmeUEID))
@@ -421,6 +509,9 @@ func (s *Server) HandleContextRequest(srcAddr string, req *s10.ContextRequest) (
 // On successful acknowledge: release S1 connection if connected and remove the UE locally.
 // The S11 bearer is NOT deleted — the new MME now owns it.
 func (s *Server) HandleContextAcknowledge(mmeUEID uint32, cause uint8) {
+	if !s.interMMETAUAllowed() {
+		return
+	}
 	log := s.log.With(zap.Uint32("mme_ue_id", mmeUEID), zap.Uint8("cause", cause))
 
 	ue, ok := s.ueManager.GetByMMEID(mmeUEID)
@@ -466,37 +557,44 @@ func (s *Server) HandleContextAcknowledge(mmeUEID uint32, cause uint8) {
 	}
 }
 
-// extractGUTIFromTAURequest decodes the raw NAS PDU (TAU Request) and returns the old GUTI.
-func (s *Server) extractGUTIFromTAURequest(nasPDU []byte) (*emm.GUTI, error) {
-	if len(nasPDU) < 2 {
-		return nil, fmt.Errorf("s10: raw TAU Request too short")
+func copyS10Octet(v *uint8) *uint8 {
+	if v == nil {
+		return nil
 	}
-	// The TAU Request may arrive plain or security-protected.
-	secHdr := nasPDU[0] & 0x0F // lower nibble is the security header type
-	var body []byte
-	if secHdr == emm.SecurityHeaderIntegrityProtected || secHdr == emm.SecurityHeaderIntegrityAndCipher {
-		if len(nasPDU) < 7 {
-			return nil, fmt.Errorf("s10: security-protected TAU Request too short")
-		}
-		_, _, inner, err := emm.ParseSecurityProtected(nasPDU)
-		if err != nil {
-			return nil, fmt.Errorf("s10: parse security header: %w", err)
-		}
-		_, body2, err := emm.ParsePlainNASMessage(inner)
-		if err != nil {
-			return nil, fmt.Errorf("s10: parse inner NAS: %w", err)
-		}
-		body = body2
-	} else {
-		// Plain NAS — skip 2-byte header (security-header-type + message-type).
-		body = nasPDU[2:]
+	n := *v
+	return &n
+}
+
+// verifiedS10TAUCountLocked returns the next authenticated uplink counter. An
+// unauthenticated NAS body or the outer GUTI alone cannot authorize export.
+func verifiedS10TAUCountLocked(ue *uecontext.Context, req *s10.ContextRequest) (uint32, bool) {
+	if ue.GUTI == nil || *ue.GUTI != req.OldGUTI || ue.EMMState != emm.StateRegistered || ue.ECMState != emm.ECMIdle ||
+		ue.IntAlg == 0 || ue.NASKSI > 6 || len(ue.KNASint) != 16 || len(ue.KASME) != 32 || len(req.RawTAURequest) < 8 {
+		return 0, false
 	}
-	tauReq, err := emm.DecodeTAURequest(body)
-	if err != nil {
-		return nil, fmt.Errorf("s10: decode TAU Request: %w", err)
+	wire := req.RawTAURequest
+	header, pd, err := emm.DecodeSecurityHeader(wire)
+	if err != nil || pd != emm.PDEPSMobilityMgmt || (header != emm.SecurityHeaderIntegrityProtected && header != emm.SecurityHeaderIntegrityAndCipher) {
+		return 0, false
 	}
-	if tauReq.OldGUTI == nil {
-		return nil, fmt.Errorf("s10: TAU Request has no GUTI")
+	last := uint32(ue.ULNASCount)
+	count := (last & 0xffff00) | uint32(wire[5])
+	if count <= last {
+		count += 256
 	}
-	return tauReq.OldGUTI, nil
+	if count <= last || count > 0xffffff {
+		return 0, false
+	}
+	decoded, err := nas.Decode(wire, ue.IntAlg, ue.EncAlg, ue.KNASint, ue.KNASenc, count)
+	if err != nil || decoded.Plain[0] != emm.PDEPSMobilityMgmt || decoded.MsgType != emm.MsgTrackingAreaUpdateRequest {
+		return 0, false
+	}
+	tau, err := emm.DecodeTAURequest(decoded.Inner)
+	if err != nil || tau.OldGUTI == nil || *tau.OldGUTI != req.OldGUTI || tau.NASKeySetIdentifier != ue.NASKSI || decoded.Inner[0]&0x80 != 0 {
+		return 0, false
+	}
+	if tau.ActiveFlag || (tau.EPSUpdateType != emm.EPSUpdateTypeTA && tau.EPSUpdateType != emm.EPSUpdateTypePeriodic) || tau.AdditionalUpdateType != nil || (tau.EPSBearerStatus != nil && tau.EPSBearerStatus.Bitmap != 1<<ue.DefaultEBI) {
+		return 0, false
+	}
+	return count, true
 }

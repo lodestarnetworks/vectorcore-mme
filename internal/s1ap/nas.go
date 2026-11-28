@@ -982,6 +982,7 @@ func (s *Server) HandleCSRResult(mmeUEID uint32, correlationID string, resp *gtp
 		SessionCreatedAt:           time.Now(),
 		LastSuccessfulS11Procedure: "create-session-response",
 	}
+	recordPDNGatewayEndpoints(pdn, resp)
 	if ue.Roaming.IsRoaming {
 		pdn.LogicalPGWInterface = uecontext.LogicalPGWInterfaceS8
 		if ue.Roaming.LogicalPGWInterface == uecontext.LogicalPGWInterfaceS5 {

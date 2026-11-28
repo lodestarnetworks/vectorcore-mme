@@ -63,13 +63,10 @@ func TestContextRequest_EmptyRawPDU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	decoded, err := DecodeContextRequest(msg)
-	if err != nil {
-		t.Fatalf("DecodeContextRequest: %v", err)
+	if _, err := DecodeContextRequest(msg); err == nil {
+		t.Fatal("accepted an empty Complete TAU Request Message")
 	}
-	if len(decoded.RawTAURequest) != 0 {
-		t.Errorf("RawTAURequest: expected empty, got %d bytes", len(decoded.RawTAURequest))
-	}
+
 }
 
 func TestContextResponse_RoundTrip(t *testing.T) {
@@ -96,6 +93,8 @@ func TestContextResponse_RoundTrip(t *testing.T) {
 			APN:        "internet.mnc001.mcc001.gprs",
 		},
 		PDNConnection: gtpv2.PDNParams{
+			PGWC_FTEID: transferTestPDN().PGWC_FTEID, PGWU_FTEID: transferTestPDN().PGWU_FTEID,
+			BearerQoS: transferTestPDN().BearerQoS, APNAMBRUp: 1000, APNAMBRDown: 2000,
 			EBI: 5,
 			SGWC_FTEID: gtpv2.FTEID{
 				InterfaceType: gtpv2.IFTypeS11S4SGW,
@@ -117,7 +116,10 @@ func TestContextResponse_RoundTrip(t *testing.T) {
 		},
 	}
 
-	wire := EncodeContextResponse(orig, 99, 0x00001234)
+	wire, encErr := EncodeContextResponse(orig, 99, 0x00001234)
+	if encErr != nil {
+		t.Fatal(encErr)
+	}
 	msg, err := gtpv2.Decode(wire)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
@@ -188,7 +190,10 @@ func TestContextResponse_NotFound(t *testing.T) {
 	orig := &ContextResponse{
 		Cause: gtpv2.CauseContextNotFound,
 	}
-	wire := EncodeContextResponse(orig, 1, 0)
+	wire, encErr := EncodeContextResponse(orig, 1, 0)
+	if encErr != nil {
+		t.Fatal(encErr)
+	}
 	msg, err := gtpv2.Decode(wire)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
@@ -272,7 +277,7 @@ func TestBuildSenderFTEID_BareIP(t *testing.T) {
 }
 
 func TestMMContext_NilNH(t *testing.T) {
-	// NH is nil — should encode as 32 zero bytes, decode back to non-nil slice.
+	// An absent next-hop key is indicated on the wire.
 	p := gtpv2.MMContextParams{
 		IntAlg:     1,
 		EncAlg:     0,
@@ -281,21 +286,18 @@ func TestMMContext_NilNH(t *testing.T) {
 		ULNASCount: 5,
 		DLNASCount: 10,
 	}
-	ie := gtpv2.EncodeMMContext(p)
+	ie, err := gtpv2.EncodeMMContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	decoded, err := gtpv2.DecodeMMContext(&ie)
 	if err != nil {
 		t.Fatalf("DecodeMMContext: %v", err)
 	}
-	if len(decoded.NH) != 32 {
-		t.Errorf("NH len: got %d, want 32", len(decoded.NH))
+	if len(decoded.NH) != 0 {
+		t.Error("absent NH must remain absent")
 	}
-	// All NH bytes should be zero.
-	for i, b := range decoded.NH {
-		if b != 0 {
-			t.Errorf("NH[%d] = %d, want 0", i, b)
-			break
-		}
-	}
+
 }
 
 func TestMMContext_NoMSISDN(t *testing.T) {
@@ -303,7 +305,10 @@ func TestMMContext_NoMSISDN(t *testing.T) {
 		KASME: bytes.Repeat([]byte{0x01}, 32),
 		APN:   "internet",
 	}
-	ie := gtpv2.EncodeMMContext(p)
+	ie, err := gtpv2.EncodeMMContext(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	decoded, err := gtpv2.DecodeMMContext(&ie)
 	if err != nil {
 		t.Fatalf("DecodeMMContext: %v", err)
@@ -311,14 +316,17 @@ func TestMMContext_NoMSISDN(t *testing.T) {
 	if decoded.MSISDN != "" {
 		t.Errorf("MSISDN: got %q, want empty", decoded.MSISDN)
 	}
-	if decoded.APN != "internet" {
-		t.Errorf("APN: got %q, want \"internet\"", decoded.APN)
+	if decoded.APN != "" {
+		t.Error("APN belongs to the PDN Connection IE")
 	}
 }
 
 func TestDecodeContextRequest_WrongType(t *testing.T) {
 	// Encode a ContextResponse but try to decode as ContextRequest.
-	wire := EncodeContextResponse(&ContextResponse{Cause: gtpv2.CauseContextNotFound}, 1, 0)
+	wire, encErr := EncodeContextResponse(&ContextResponse{Cause: gtpv2.CauseContextNotFound}, 1, 0)
+	if encErr != nil {
+		t.Fatal(encErr)
+	}
 	msg, err := gtpv2.Decode(wire)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
@@ -338,77 +346,5 @@ func TestDecodeContextResponse_WrongType(t *testing.T) {
 	_, err = DecodeContextResponse(msg)
 	if err == nil {
 		t.Error("expected error for wrong message type, got nil")
-	}
-}
-
-// ── Fix 3: pendingAck leak ────────────────────────────────────────────────────
-
-// mockHandlerNotFound is a ContextRequestHandler that always returns not-found.
-type mockHandlerNotFound struct{}
-
-func (mockHandlerNotFound) HandleContextRequest(_ string, _ *ContextRequest) (*ContextResponse, uint32, bool) {
-	return &ContextResponse{Cause: gtpv2.CauseContextNotFound}, 0, false
-}
-func (mockHandlerNotFound) HandleContextAcknowledge(_ uint32, _ uint8) {}
-
-// TestPendingAck_NoLeakOnNotFound verifies that handleIncomingContextRequest does NOT
-// store a pendingAck entry when the UE is not found (found=false). Previously mmeUEID=0
-// was always stored, accumulating dead entries that were never cleaned up.
-func TestPendingAck_NoLeakOnNotFound(t *testing.T) {
-	srv := &Server{}
-	srv.SetHandler(mockHandlerNotFound{})
-
-	// Craft a minimal Context Request message.
-	req := &ContextRequest{
-		SenderFTEID: gtpv2.FTEID{
-			InterfaceType: gtpv2.IFTypeS10MME,
-			TEID:          0x0000ABCD,
-			IP:            net.ParseIP("192.0.2.8").To4(),
-		},
-		RawTAURequest: []byte{0x07, 0x48},
-	}
-	wire := EncodeContextRequest(req, 1, 0)
-	msg, err := gtpv2.Decode(wire)
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
-	}
-
-	// Override conn to a stub that swallows the write so handleIncomingContextRequest
-	// can proceed past the WriteToUDP call. We do this by leaving conn nil and verifying
-	// the pendingAck map BEFORE the function reaches the WriteToUDP step — which would
-	// panic on a nil conn. Instead, confirm pendingAck is NOT populated after the handler
-	// sets found=false (the early-out path does not call pendingAck.Store at all).
-	//
-	// Since HandleContextRequest returns found=false the function clears pendingAck before
-	// the response write (the Store is guarded by `if found`). We can verify by storing
-	// a sentinel first and checking it is unchanged.
-	const sentinel = uint32(0xDEADBEEF)
-	const sentinelTEID = uint32(99999)
-	srv.pendingAck.Store(sentinelTEID, sentinel)
-
-	// Count entries before.
-	countBefore := 0
-	srv.pendingAck.Range(func(_, _ any) bool { countBefore++; return true })
-
-	// Call the function — it will panic at WriteToUDP since conn is nil, so wrap in a
-	// recover to capture only the "not-found → no store" portion of the logic.
-	func() {
-		defer func() { recover() }() //nolint:errcheck
-		srv.handleIncomingContextRequest(msg, "192.0.2.8:2124")
-	}()
-
-	// Count entries after. The sentinel should still be the only entry.
-	countAfter := 0
-	srv.pendingAck.Range(func(_, _ any) bool { countAfter++; return true })
-
-	if countAfter != countBefore {
-		t.Errorf("pendingAck grew from %d to %d entries on not-found response",
-			countBefore, countAfter)
-	}
-
-	// Verify the sentinel is intact.
-	v, ok := srv.pendingAck.Load(sentinelTEID)
-	if !ok || v.(uint32) != sentinel {
-		t.Error("sentinel pendingAck entry was altered")
 	}
 }

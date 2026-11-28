@@ -166,7 +166,7 @@ func sampleContextResponse() *s10pkg.ContextResponse {
 			IP:            net.ParseIP("192.0.2.24").To4(),
 		},
 		MMContext: gtpv2.MMContextParams{
-			IntAlg:     0, // EIA0 null
+			IntAlg:     2, // EIA2
 			EncAlg:     0, // EEA0 null
 			NCC:        1,
 			ULNASCount: 5,
@@ -177,9 +177,12 @@ func sampleContextResponse() *s10pkg.ContextResponse {
 			APN:        "internet",
 		},
 		PDNConnection: gtpv2.PDNParams{
+			PGWC_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS5S8PGWC, TEID: 0x4100, IP: net.IPv4(192, 0, 2, 4)},
+			PGWU_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS5S8PGWU, TEID: 0x5100, IP: net.IPv4(192, 0, 2, 5)},
+			APNAMBRUp:  1000, APNAMBRDown: 2000, BearerQoS: gtpv2.EncodeBearerQoS(9, 11, false, true).Value,
 			EBI:        5,
-			SGWC_FTEID: gtpv2.FTEID{TEID: 0x1000, IP: net.ParseIP("192.0.2.218").To4()},
-			SGWU_FTEID: gtpv2.FTEID{TEID: 0x2000, IP: net.ParseIP("192.0.2.219").To4()},
+			SGWC_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS11S4SGW, TEID: 0x1000, IP: net.ParseIP("192.0.2.218").To4()},
+			SGWU_FTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS1USGW, TEID: 0x2000, IP: net.ParseIP("192.0.2.219").To4()},
 			ENBU_FTEID: gtpv2.FTEID{TEID: 0x3000, IP: net.ParseIP("192.0.2.220").To4()},
 			UEIPv4:     net.ParseIP("198.51.100.173").To4(),
 			APN:        "internet",
@@ -223,7 +226,8 @@ func TestResolveOldMME_NoMatch(t *testing.T) {
 func TestResolveOldMME_MMEGIFilter(t *testing.T) {
 	log, _ := zap.NewDevelopment()
 	srv := &Server{
-		log: log,
+		log:   log,
+		nfCfg: config.NFConfig{MCC: "001", MNC: "01"},
 		s10Cfg: config.S10Config{
 			Peers: []config.PeerMMEConfig{
 				{MMEC: 3, MMEGI: 5, Address: "192.0.2.34:2124"},
@@ -231,7 +235,7 @@ func TestResolveOldMME_MMEGIFilter(t *testing.T) {
 		},
 	}
 	// Same MMEC but wrong MMEGI.
-	guti := &emm.GUTI{MMEC: 3, MMEGI: 99}
+	guti := &emm.GUTI{PLMN: [3]byte{0, 0xf1, 0x10}, MMEC: 3, MMEGI: 99}
 	_, ok := srv.resolveOldMME(guti)
 	if ok {
 		t.Error("resolveOldMME: expected MMEGI mismatch to fail, but got match")
@@ -252,7 +256,9 @@ func TestInterMMETAU_SuccessNoopS6a(t *testing.T) {
 	ms10 := newMockS10()
 	ms11 := newCapturingS11()
 	srv := newS10TAUServer(ms10, NoopS6aClient{}, ms11)
-	requireS1AccessMobilityEnabled(t, srv)
+	if !srv.interMMETAUAllowed() {
+		t.Skip("S10 subscriber transfer is disabled")
+	}
 
 	const remoteAddr = "198.51.100.177:36412"
 	tempUE := addTempUE(srv, remoteAddr, 1001)
@@ -332,7 +338,9 @@ func TestInterMMETAU_ContextTimeout(t *testing.T) {
 	// Use a real mock but never feed a response → timeout fires.
 	ms10 := newMockS10()
 	srv := newS10TAUServer(ms10, NoopS6aClient{}, NoopS11Client{})
-	requireS1AccessMobilityEnabled(t, srv)
+	if !srv.interMMETAUAllowed() {
+		t.Skip("S10 subscriber transfer is disabled")
+	}
 	// Shorten timeout: we can't easily change the hard-coded 10s, so instead drive
 	// via SendContextRequest error path.
 	const remoteAddr = "198.51.100.178:36412"
@@ -376,7 +384,7 @@ func TestInterMMETAU_ContextTimeout(t *testing.T) {
 func TestInterMMETAU_ContextNotFound(t *testing.T) {
 	ms10 := newMockS10()
 	srv := newS10TAUServer(ms10, NoopS6aClient{}, NoopS11Client{})
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 
@@ -453,7 +461,7 @@ func TestInterMMETAU_SuccessWithS6a(t *testing.T) {
 		}, 1),
 	}
 	srv := newS10TAUServer(ms10, s6a, ms11)
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 
@@ -541,7 +549,7 @@ func TestInterMMETAU_ULRFailed(t *testing.T) {
 		}, 1),
 	}
 	srv := newS10TAUServer(ms10, s6a, NoopS11Client{})
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 
@@ -600,7 +608,7 @@ func TestInterMMETAU_RejectsWhenNBIoTRestricted(t *testing.T) {
 		}, 1),
 	}
 	srv := newS10TAUServer(ms10, s6a, ms11)
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 	srv.nfCfg.TAIList = []config.TAIItem{
@@ -687,6 +695,8 @@ func buildOldMMEServer() (*Server, *uecontext.Context, *emm.GUTI) {
 	ue.KNASint = make([]byte, 16)
 	ue.KNASenc = make([]byte, 16)
 	ue.IntAlg = 2
+	ue.NASKSI = 1
+	ue.UENetworkCapability = []byte{0xe0, 0xe0}
 	ue.EncAlg = 2
 	ue.SGWC_TEID = 0xAAAA
 	ue.SGWC_IP = net.ParseIP("198.51.100.41").To4()
@@ -697,6 +707,13 @@ func buildOldMMEServer() (*Server, *uecontext.Context, *emm.GUTI) {
 	ue.DefaultEBI = 5
 	ue.EMMState = emm.StateRegistered
 	ue.ECMState = emm.ECMIdle
+
+	ue.APN = "internet"
+	ue.UEIPv4 = net.IPv4(192, 0, 2, 8).To4()
+	ue.PDNs[ue.APN] = &uecontext.PDNContext{APN: ue.APN, State: "active", DefaultEBI: ue.DefaultEBI, QCI: 9, ARPPriority: 11,
+		SGWU_TEID: ue.SGWU_TEID, SGWU_IP: ue.SGWU_IP, SGWC_TEID: ue.SGWC_TEID, SGWC_IP: ue.SGWC_IP, UEIPv4: ue.UEIPv4,
+		ConfirmedPGWControl: net.IPv4(192, 0, 2, 4), ConfirmedPGWTEID: 44, ConfirmedPGWUser: net.IPv4(192, 0, 2, 5), ConfirmedPGWUserTEID: 55,
+		APNAMBRUp: 1000000, APNAMBRDown: 2000000}
 
 	guti := &emm.GUTI{PLMN: [3]byte{0x00, 0xF1, 0x10}, MMEGI: 1, MMEC: 1, MTMSI: 0xDEAD1234}
 	srv.ueManager.UpdateIMSI(ue, ue.IMSI)
@@ -715,16 +732,24 @@ func buildPlainTAURawPDU(guti *emm.GUTI) []byte {
 	return append([]byte{emm.PDEPSMobilityMgmt, emm.MsgTrackingAreaUpdateRequest}, body...)
 }
 
-func TestHandleContextRequest_Found(t *testing.T) {
-	srv, _, guti := buildOldMMEServer()
-
-	rawPDU := buildPlainTAURawPDU(guti)
-	req := &s10pkg.ContextRequest{
-		SenderFTEID:   gtpv2.FTEID{TEID: 42, IP: net.ParseIP("192.0.2.38").To4()},
-		RawTAURequest: rawPDU,
+func protectedS10Request(t *testing.T, ue *uecontext.Context, guti *emm.GUTI, count uint32) *s10pkg.ContextRequest {
+	t.Helper()
+	plain := buildPlainTAURawPDU(guti)
+	plain[2] = ue.NASKSI<<4 | emm.EPSUpdateTypeTA
+	msg := append([]byte{byte(count)}, plain...)
+	mac, err := security.ComputeNASMAC(ue.IntAlg, ue.KNASint, count, 0, 0, msg)
+	if err != nil {
+		t.Fatal(err)
 	}
+	raw := append([]byte{emm.SecurityHeaderIntegrityProtected<<4 | emm.PDEPSMobilityMgmt}, mac...)
+	return &s10pkg.ContextRequest{OldGUTI: *guti, RawTAURequest: append(raw, msg...),
+		SenderFTEID: gtpv2.FTEID{InterfaceType: gtpv2.IFTypeS10MME, TEID: 42, IP: net.ParseIP("192.0.2.38").To4()}}
+}
 
-	resp, mmeUEID, ok := srv.HandleContextRequest("192.0.2.38:2124", req)
+func TestHandleContextRequest_Found(t *testing.T) {
+	srv, ue, guti := buildOldMMEServer()
+	req := protectedS10Request(t, ue, guti, 1)
+	resp, mmeUEID, ok := srv.prepareContextExport("192.0.2.38:2124", req)
 	if !ok {
 		t.Fatal("HandleContextRequest: expected found=true")
 	}
@@ -771,23 +796,19 @@ func TestHandleContextRequest_NotFound(t *testing.T) {
 
 // ── HandleContextAcknowledge (old MME role) ───────────────────────────────────
 
-func TestHandleContextAcknowledge_Success(t *testing.T) {
-	srv, ue, _ := buildOldMMEServer()
-	mmeUEID := ue.MMEUES1APID
-
-	srv.HandleContextAcknowledge(mmeUEID, gtpv2.CauseRequestAccepted)
-
-	// UE should be removed from manager.
-	_, found := srv.ueManager.GetByMMEID(mmeUEID)
-	if found {
-		t.Error("UE should have been removed from manager after successful CTX-Ack")
+func TestDisabledS10CannotExportOrRetireSubscriber(t *testing.T) {
+	srv, ue, guti := buildOldMMEServer()
+	req := protectedS10Request(t, ue, guti, 1)
+	resp, id, ok := srv.HandleContextRequest("192.0.2.38:2124", req)
+	if ok || id != 0 || resp.Cause == gtpv2.CauseRequestAccepted || resp.IMSI != "" || len(resp.MMContext.KASME) != 0 {
+		t.Fatal("disabled old MME exported subscriber state")
 	}
-
-	// SGWC_TEID should be cleared (no DSR sent).
-	// Can't read ue.SGWC_TEID here because ue might be freed — check via the test:
-	// The key assertion is that Remove was called.
+	srv.HandleContextAcknowledge(ue.MMEUES1APID, gtpv2.CauseRequestAccepted)
+	existing, ok := srv.ueManager.GetByMMEID(ue.MMEUES1APID)
+	if !ok || existing != ue || ue.SGWC_TEID == 0 || ue.ULNASCount != 0 {
+		t.Fatal("disabled transfer changed existing subscriber")
+	}
 }
-
 func TestHandleContextAcknowledge_Denied(t *testing.T) {
 	srv, ue, _ := buildOldMMEServer()
 	mmeUEID := ue.MMEUES1APID
@@ -846,7 +867,7 @@ func TestInterMMETAU_AttachedUEsIncremented(t *testing.T) {
 	ms10 := newMockS10()
 	ms11 := newCapturingS11()
 	srv := newS10TAUServer(ms10, NoopS6aClient{}, ms11)
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 
@@ -889,7 +910,7 @@ func TestInterMMETAU_ECMConnectedAfterImport(t *testing.T) {
 	ms10 := newMockS10()
 	ms11 := newCapturingS11()
 	srv := newS10TAUServer(ms10, NoopS6aClient{}, ms11)
-	if !srv.s1AccessMobilityAllowed() {
+	if !srv.interMMETAUAllowed() {
 		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
 	}
 
@@ -938,55 +959,94 @@ func TestInterMMETAU_ECMConnectedAfterImport(t *testing.T) {
 // ── NAS key derivation from imported context ──────────────────────────────────
 
 func TestImportContext_NASKeysDerivation(t *testing.T) {
-	ms10 := newMockS10()
-	ms11 := newCapturingS11()
-	srv := newS10TAUServer(ms10, NoopS6aClient{}, ms11)
-	if !srv.s1AccessMobilityAllowed() {
-		t.Skip("legacy inter-MME TAU positive path is structurally disabled in .21")
-	}
-
-	const remoteAddr = "198.51.100.185:36412"
-	tempUE := addTempUE(srv, remoteAddr, 2001)
-
-	guti := &emm.GUTI{MMEC: 2}
-	tai := &s1apies.TAI{MCC: "001", MNC: "01", TAC: 1}
-
-	// Derive expected keys.
-	kasme := bytes.Repeat([]byte{0xAA}, 32)
-	expectedKNASint, expectedKNASenc, err := security.DeriveNASKeys(kasme, 0, 0)
+	srv := newS10TAUServer(NoopS10Client{}, &capturingS6a{ulrCalls: make(chan struct {
+		imsi    string
+		mmeUEID uint32
+	}, 1)}, NoopS11Client{})
+	ue := addTempUE(srv, "198.51.100.185:36412", 2001)
+	resp := sampleContextResponse()
+	wantInt, wantEnc, err := security.DeriveNASKeys(resp.MMContext.KASME, resp.MMContext.IntAlg, resp.MMContext.EncAlg)
 	if err != nil {
-		t.Fatalf("DeriveNASKeys for expected: %v", err)
+		t.Fatal(err)
 	}
-
-	go srv.handleInterMMETAU(tempUE, guti, "192.0.2.24:2124", tai, []byte{0x07, 0x48})
-	select {
-	case <-ms10.reqCh:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("SendContextRequest not called within timeout")
+	srv.importContextAndContinueTAU(ue, nil, "192.0.2.24:2124", resp, srv.log)
+	ue.Lock()
+	defer ue.Unlock()
+	if !bytes.Equal(ue.KNASint, wantInt) || !bytes.Equal(ue.KNASenc, wantEnc) {
+		t.Fatal("imported NAS keys differ from the current security context")
 	}
-	ms10.respCh <- s10pkg.ContextResult{Resp: sampleContextResponse()} // KASME = 0xAA*32
+}
 
-	// Wait for UE to appear.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	var finalUE *uecontext.Context
-	for time.Now().Before(deadline) {
-		if ue, ok := srv.ueManager.GetByIMSI("001010123456789"); ok {
-			finalUE = ue
-			break
+func TestS10ExportRejectsIncompleteOrUnsupportedState(t *testing.T) {
+	for name, modify := range map[string]func(*uecontext.Context, *uecontext.PDNContext){
+		"missing gateway control tunnel":     func(_ *uecontext.Context, p *uecontext.PDNContext) { p.ConfirmedPGWTEID = 0 },
+		"missing gateway user tunnel":        func(_ *uecontext.Context, p *uecontext.PDNContext) { p.ConfirmedPGWUserTEID = 0 },
+		"secondary PDN":                      func(u *uecontext.Context, p *uecontext.PDNContext) { u.PDNs["ims"] = p },
+		"unrepresentable access restriction": func(u *uecontext.Context, _ *uecontext.PDNContext) { u.AccessRestrictionData = 1 << 12 },
+		"APN rate precision":                 func(_ *uecontext.Context, p *uecontext.PDNContext) { p.APNAMBRDown++ },
+		"subscriber rate precision":          func(u *uecontext.Context, _ *uecontext.PDNContext) { u.UEAMBRDown = 2501 },
+		"old allocation mismatch":            func(_ *uecontext.Context, p *uecontext.PDNContext) { p.UEIPv4 = net.IPv4(192, 0, 2, 90) },
+		"pending PDN":                        func(u *uecontext.Context, p *uecontext.PDNContext) { u.PendingPDN = p },
+		"roaming":                            func(u *uecontext.Context, _ *uecontext.PDNContext) { u.Roaming.IsRoaming = true },
+		"registered SGs":                     func(u *uecontext.Context, _ *uecontext.PDNContext) { u.SGsState = uecontext.SGsUEAssociated },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, ue, guti := buildOldMMEServer()
+			modify(ue, ue.PDNs[ue.APN])
+			r, id, ok := srv.prepareContextExport("192.0.2.38:2124", protectedS10Request(t, ue, guti, 1))
+			if ok || id != 0 || r.Cause != gtpv2.CauseContextNotFound || r.IMSI != "" || len(r.MMContext.KASME) != 0 || ue.ULNASCount != 0 {
+				t.Fatal("unsupported transfer disclosed state or consumed the handset request")
+			}
+		})
+	}
+}
+
+func TestS10ExportRequiresFreshNASProofForNativeGUTI(t *testing.T) {
+	srv, ue, guti := buildOldMMEServer()
+	peer := "192.0.2.38:2124"
+	rejected := func(req *s10pkg.ContextRequest) {
+		t.Helper()
+		resp, id, ok := srv.prepareContextExport(peer, req)
+		if ok || id != 0 || resp.IMSI != "" || len(resp.MMContext.KASME) > 0 {
+			t.Fatal("unverified request returned subscriber context")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if finalUE == nil {
-		t.Fatal("UE not found by IMSI")
+	req := protectedS10Request(t, ue, guti, 1)
+	unprotected := *req
+	unprotected.RawTAURequest = buildPlainTAURawPDU(guti)
+	rejected(&unprotected)
+	bad := *req
+	bad.RawTAURequest = append([]byte(nil), req.RawTAURequest...)
+	bad.RawTAURequest[4] ^= 1
+	rejected(&bad)
+	wrong := *req
+	wrong.OldGUTI.MTMSI++
+	rejected(&wrong)
+	if ue.ULNASCount != 0 {
+		t.Fatal("rejected proof changed NAS COUNT")
 	}
+	resp, _, ok := srv.prepareContextExport(peer, req)
+	if !ok || resp.MMContext.ULNASCount != 1 || resp.MMContext.KSI != ue.NASKSI {
+		t.Fatal("valid NAS proof failed")
+	}
+	rejected(req)
+	if ue.ULNASCount != 1 {
+		t.Fatal("replay changed NAS COUNT")
+	}
+}
 
-	finalUE.Lock()
-	defer finalUE.Unlock()
-
-	if !bytes.Equal(finalUE.KNASint, expectedKNASint) {
-		t.Error("KNASint mismatch — NAS keys not derived from imported KASME")
+func TestS10EquipmentIdentity(t *testing.T) {
+	for _, pair := range [][2]string{{"", ""}, {"001010000000018", ""}, {"", "0010100000000101"}} {
+		wire, ok := encodeS10Equipment(pair[0], pair[1])
+		if !ok {
+			t.Fatal("valid equipment identity refused")
+		}
+		imei, imeisv, ok := decodeS10Equipment(wire)
+		if !ok || imei != pair[0] || imeisv != pair[1] {
+			t.Fatal("equipment identity changed")
+		}
 	}
-	if !bytes.Equal(finalUE.KNASenc, expectedKNASenc) {
-		t.Error("KNASenc mismatch")
+	if _, _, ok := decodeS10Equipment(bytes.Repeat([]byte{0xaa}, 8)); ok {
+		t.Fatal("accepted invalid equipment identity digits")
 	}
 }

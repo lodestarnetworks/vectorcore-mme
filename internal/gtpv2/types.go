@@ -42,6 +42,7 @@ const (
 	IETypeAPN                uint8 = 71
 	IETypeAMBR               uint8 = 72
 	IETypeEBI                uint8 = 73
+	IETypeIPAddress          uint8 = 74
 	IETypeMEI                uint8 = 75
 	IETypeMSISDN             uint8 = 76
 	IETypeIndication         uint8 = 77
@@ -60,7 +61,8 @@ const (
 	IETypeMMContext          uint8 = 107 // TS 29.274 §8.38 (EPS Security Context)
 	IETypePDNConnection      uint8 = 109 // TS 29.274 §8.41 (grouped bearer context)
 	IETypeUETimeZone         uint8 = 114
-	IETypeCompleteRequestMsg uint8 = 116 // TS 29.274 §8.47 (raw NAS PDU)
+	IETypeCompleteRequestMsg uint8 = 116 // TS 29.274 §8.46
+	IETypeGUTI               uint8 = 117 // TS 29.274 §8.47
 	IETypeAPNRestriction     uint8 = 127
 	IETypeSelectionMode      uint8 = 128
 	IETypeNodeType           uint8 = 135
@@ -234,6 +236,7 @@ const (
 const (
 	IFTypeS1UENB   uint8 = 0  // S1-U eNB GTP-U
 	IFTypeS1USGW   uint8 = 1  // S1-U SGW GTP-U
+	IFTypeS5S8PGWU uint8 = 5  // S5/S8 PGW GTP-U
 	IFTypeS5S8SGWC uint8 = 6  // S5/S8 SGW GTP-C
 	IFTypeS5S8PGWC uint8 = 7  // S5/S8 PGW GTP-C
 	IFTypeS11MME   uint8 = 10 // S11 MME GTP-C

@@ -134,6 +134,7 @@ func pathSwitchMBRBearersFromContextLocked(ue *uecontext.Context, requested []pa
 
 func clearPathSwitchReservationLocked(ue *uecontext.Context) {
 	ue.S1PathSwitchPending = false
+	ue.S1PathSwitchFromS1Handover = false
 	ue.S1PathSwitchBindingGeneration = 0
 	ue.S1PathSwitchRemote = ""
 	ue.S1PathSwitchAssociationEpoch = 0

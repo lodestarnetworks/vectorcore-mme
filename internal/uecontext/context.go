@@ -16,6 +16,26 @@ import (
 	"github.com/vectorcore/mme/internal/plmn"
 )
 
+// HandoverBearer records the target S1-U endpoint admitted by the target radio.
+type UnsettledHandoverTarget struct {
+	Epoch    uint64
+	ENBID    uint32
+	HasENBID bool
+}
+
+type HandoverSessionOwner struct {
+	EBI                uint8
+	SGWPeer            string
+	SGWTEID, LocalTEID uint32
+	SessionGeneration  uint64
+}
+
+type HandoverBearer struct {
+	EBI  uint8
+	TEID uint32
+	IP   net.IP
+}
+
 type S1BindingState uint8
 
 // SMSRegistrationState is per UE: enabling SGd at node level does not
@@ -295,6 +315,7 @@ type Context struct {
 	// logical-S1 replacement. The associated generation is immutable until the
 	// MBR callback either commits or fails.
 	S1PathSwitchPending           bool
+	S1PathSwitchFromS1Handover    bool
 	S1PathSwitchGeneration        uint64
 	S1PathSwitchBindingGeneration uint64
 	S1PathSwitchRemote            string
@@ -348,12 +369,14 @@ type Context struct {
 	// already won admission. While set, no new UE-associated operation or
 	// logical-S1 replacement may start. Reset Acknowledge is withheld until the
 	// last admitted callback has left and the S1 resources/IDs are released.
-	S1ResetPending          bool
-	S1ResetRemote           string
-	S1ResetAssociationEpoch uint64
-	S1ResetMMEID            uint32
-	S1ResetENBID            uint32
-	S1ResetReason           string
+	S1ResetPending           bool
+	S1ResetRemote            string
+	S1ResetAssociationEpoch  uint64
+	S1ResetMMEID             uint32
+	S1ResetENBID             uint32
+	S1ResetENBIDUnknown      bool
+	S1ResetOtherENBIDUnknown bool
+	S1ResetReason            string
 	// An X2 handover has two radio endpoints. Keep the other exact tuple until
 	// Reset cleanup completes, including after RABR clears the serving tuple.
 	S1ResetOtherRemote           string
@@ -612,18 +635,30 @@ type Context struct {
 	PostICSDebugGeneration uint64
 
 	// S1 handover state (transient, not persisted to DB)
-	HOState                  HOState
-	HOGeneration             uint64
-	HOSrcENBAddr             string // source eNB remote addr (preserved during HO)
-	HOSrcENBS1APID           uint32 // source eNB UE S1AP ID (preserved during HO)
-	HOSrcAssociationEpoch    uint64
-	HOSrcBindingGeneration   uint64
-	HOTargetENBAddr          string
-	HOTargetAssociationEpoch uint64
-	HOTargetENBUEID          uint32
-	HOTargetENBU_TEID        uint32 // from E-RABAdmittedList
-	HOTargetENBU_IP          net.IP
-	HOSrcToTgtContainer      []byte // forwarded opaquely to target eNB
+	HOState                    HOState
+	HOGeneration               uint64
+	HOSrcENBAddr               string // source eNB remote addr (preserved during HO)
+	HOSrcENBS1APID             uint32 // source eNB UE S1AP ID (preserved during HO)
+	HOSrcAssociationEpoch      uint64
+	HOSrcBindingGeneration     uint64
+	HOTargetENBAddr            string
+	HOTargetAssociationEpoch   uint64
+	HOTargetENBUEID            uint32
+	HOTargetENBU_TEID          uint32 // from E-RABAdmittedList
+	HOTargetENBU_IP            net.IP
+	HOTargetTAI                emm.TAI
+	HOTargetGlobalID           string
+	HORequestedEBIs            uint16
+	HOAdmitted                 []HandoverBearer
+	HOReleaseTargetReservation func()
+	HORequestBearerList        []byte
+	HORequestSessionOwners     []HandoverSessionOwner
+	// A timed-out or cancelled preparation has no on-wire generation.
+	// Retrying the same target on that association could accept its late reply.
+	HOUnsettledTargets         map[string]UnsettledHandoverTarget
+	HOReleasedTargets          map[string]UnsettledHandoverTarget
+	HOReleaseCommandGeneration *uint64
+	HOSrcToTgtContainer        []byte // forwarded opaquely to target eNB
 
 	// S10 inter-MME TAU transient state (cleared after Context Acknowledge is sent)
 	S10OldMMEAddr string // old MME UDP addr ("ip:port") for sending Context Acknowledge
@@ -745,6 +780,14 @@ type PDNContext struct {
 	APN                     string
 	ConnectivityRequestType uint8
 	SelectedPGW             net.IP
+	// ConfirmedPGWControl is the SGW-reported S5/S8 PGW control endpoint.
+	// Selection hints can predate PGW reselection and are not proof of ownership.
+	ConfirmedPGWControl     net.IP
+	ConfirmedPGWTEID        uint32
+	ConfirmedPGWUser        net.IP // Default bearer S5/S8 user-plane endpoint at the PGW.
+	ConfirmedPGWUserTEID    uint32
+	APNRestriction          *uint8
+	SelectionMode           *uint8
 	PGWSelectionSource      string
 	LogicalPGWInterface     LogicalPGWInterface
 	PGWHPLMN                plmn.PLMN

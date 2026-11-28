@@ -503,6 +503,10 @@ func (m *Manager) RemoveWithCleanup(ctx *Context, cleanup func(*Context)) bool {
 	pendingOldGUTI := ctx.PendingOldGUTI
 	pendingGUTI := ctx.PendingGUTI
 	ctx.StopAllTimers()
+	if ctx.HOReleaseTargetReservation != nil {
+		ctx.HOReleaseTargetReservation()
+		ctx.HOReleaseTargetReservation = nil
+	}
 	ctx.mu.Unlock()
 	if imsi != "" {
 		m.deleteIMSIIfOwned(imsi, ctx)

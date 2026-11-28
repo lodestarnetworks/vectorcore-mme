@@ -186,7 +186,8 @@ var (
 		Name:      "handover_total",
 		Help:      "Intra-MME S1 handover events by phase and result.",
 	}, []string{"phase", "result"})
-	// phase: "preparation" | "execution"
+	// phase: "preparation" | "execution" | "source_cleanup"
+	// source_cleanup records sent, pre_fifo_failure, unconfirmed, or superseded.
 	// result: "attempt" | "success" | "failure" | "timeout" | "no_target_enb" |
 	//         "ue_not_found" | "no_bearer" | "wrong_state" | "s11_error"
 )

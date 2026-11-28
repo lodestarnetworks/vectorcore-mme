@@ -108,13 +108,6 @@ func pendingProcedureOwnerCount(srv *Server) int {
 	return count
 }
 
-func requireS1AccessMobilityEnabled(t *testing.T, srv *Server) {
-	t.Helper()
-	if !srv.s1AccessMobilityAllowed() {
-		t.Skip("legacy S1 access-mobility positive path is structurally disabled in .21")
-	}
-}
-
 func TestX2PathSwitchIncompleteRequestFailsBeforeMutationIncludingENBIDZero(t *testing.T) {
 	mock := newMBRMock(nil)
 	srv := newTestServer(mock) // mandatory TAI, ECGI and capabilities are intentionally absent

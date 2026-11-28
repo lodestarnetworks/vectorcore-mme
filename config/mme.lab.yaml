@@ -11,6 +11,7 @@ nf:
     - {mcc: "001", mnc: "01", tac: 1}
 
 s1ap:
+  s1_handover: false
   bind_address: "127.0.0.1"
   bind_port: 36412
 

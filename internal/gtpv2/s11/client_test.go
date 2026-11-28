@@ -992,3 +992,31 @@ func TestDDNFailureIndicationAllocatesFreshSequenceAndUsesSGWReceiverTEID(t *tes
 		t.Fatalf("Failure Indication send owner leaked: %+v", got)
 	}
 }
+
+func TestIdleRelocationRejectsAmbiguousOwnershipBeforeSending(t *testing.T) {
+	template := gtpv2.ModifyBearerRequest{
+		IdleMMERelocation: true, CorrelationID: "idle-transfer", SGWAddress: "127.0.0.3:2123",
+		SGWC_TEID: 101, MMEC_TEID: 202, ExpectedMMES11TEID: 202, MMEC_IP: net.ParseIP("127.0.0.2"),
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*gtpv2.ModifyBearerRequest)
+	}{
+		{"mismatched reply tunnel", func(r *gtpv2.ModifyBearerRequest) { r.ExpectedMMES11TEID++ }},
+		{"missing gateway tunnel", func(r *gtpv2.ModifyBearerRequest) { r.SGWC_TEID = 0 }},
+		{"unaddressable owner", func(r *gtpv2.ModifyBearerRequest) { r.MMEC_IP = net.IPv4zero }},
+		{"IPv6 owner on IPv4 socket", func(r *gtpv2.ModifyBearerRequest) { r.MMEC_IP = net.ParseIP("2001:db8::1") }},
+		{"missing correlation", func(r *gtpv2.ModifyBearerRequest) { r.CorrelationID = "" }},
+		{"retained access tunnel", func(r *gtpv2.ModifyBearerRequest) { r.ENBU_TEID = 88 }},
+		{"retained bearer", func(r *gtpv2.ModifyBearerRequest) { r.Bearers = []gtpv2.ModifyBearer{{EBI: 5}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := template
+			tc.change(&r)
+			c := new(Client)
+			if err := c.SendMBR(1, &r); err == nil {
+				t.Fatal("ambiguous idle relocation accepted")
+			}
+		})
+	}
+}

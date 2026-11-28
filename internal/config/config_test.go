@@ -846,3 +846,29 @@ operator:
 		t.Fatal("Load() expected invalid operator.nitz.timezone error")
 	}
 }
+
+func TestS1HandoverIsIndependentOfS10(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		enabled      bool
+	}{
+		{"default", "", false},
+		{"opt in", "s1ap:\n  s1_handover: true\n", true},
+		{"explicit off", "s1ap:\n  s1_handover: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := "nf:\n  origin_host: mme.example.test\n  origin_realm: example.test\n  mcc: \"001\"\n  mnc: \"01\"\n" + tc.fields
+			path := filepath.Join(t.TempDir(), "mme.yaml")
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := load(t, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.S1AP.S1Handover != tc.enabled || cfg.S10.Enabled {
+				t.Fatalf("S1 handover=%t S10=%t", cfg.S1AP.S1Handover, cfg.S10.Enabled)
+			}
+		})
+	}
+}
